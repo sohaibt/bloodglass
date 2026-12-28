@@ -1,0 +1,3 @@
+# Exclude helper test/benchmark scripts from GitHub's language bar until Linguist recognizes .blood
+scripts/* linguist-vendored
+bench linguist-vendored

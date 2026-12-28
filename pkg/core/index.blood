@@ -1,0 +1,930 @@
+namespace bloodglass.core
+
+/// One indexed note held in memory.
+pub struct IndexedNote {
+    pub id: u64
+    pub rel_path: str
+    pub title: str
+    pub mtime_ns: i64
+    pub size_bytes: u64
+    pub hash: str
+    pub word_count: u64
+    pub body: str
+    pub title_lower: str
+    pub body_lower: str
+    pub aliases: Vec<str>
+    pub tags: Vec<str>
+    pub headings: Vec<Heading>
+    pub links: Vec<WikiLink>
+}
+
+/// A Markdown file that is in the vault but not in the index, because it cannot be read.
+pub struct SkippedNote {
+    pub rel_path: str
+    pub mtime_ns: i64
+    pub size_bytes: u64
+    /// True when the file opens but is not UTF-8 text. False when it does not open.
+    pub not_text: bool
+}
+
+/// In-memory vault index. Maps keyed by vault strings use SecureMap.
+pub struct VaultIndex {
+    pub vault_root: str
+    pub cache_path: str
+    pub notes: Vec<IndexedNote>
+    pub by_path: std.SecureMap<str, u64>
+    pub by_title: std.SecureMap<str, Vec<u64>>
+    pub by_alias: std.SecureMap<str, Vec<u64>>
+    pub by_tag: std.SecureMap<str, Vec<u64>>
+    pub by_id_pos: std.Map<u64, u64>
+    pub switch_labels: Vec<str>
+    pub switch_paths: Vec<str>
+    pub switch_kinds: Vec<str>
+    pub skipped: Vec<SkippedNote>
+    pub sip_key: std.crypto.SipKey
+}
+
+@derive(sql.Row)
+priv struct NoteRow {
+    id: i64
+    rel_path: str
+    title: str
+    mtime_ns: i64
+    size_bytes: i64
+    hash: str
+    word_count: i64
+    body_text: str
+}
+
+@derive(Copy, sql.Row)
+priv struct IdRow {
+    id: i64
+}
+
+@derive(sql.Row)
+priv struct RelIdRow {
+    id: i64
+    rel_path: str
+}
+
+priv struct PendingNote {
+    rel: str
+    mtime_ns: i64
+    size_bytes: u64
+    parsed: ParsedNote
+}
+
+@derive(sql.Row)
+priv struct AliasRow {
+    note_id: i64
+    alias: str
+}
+
+@derive(sql.Row)
+priv struct TagRow {
+    note_id: i64
+    tag: str
+}
+
+@derive(sql.Row)
+priv struct LinkRow {
+    src_note_id: i64
+    raw_target: str
+    dst_note_id: i64
+    anchor: str
+    line_no: i64
+    context: str
+}
+
+@derive(sql.Row)
+priv struct HeadingRow {
+    note_id: i64
+    level: i64
+    text: str
+    line_no: i64
+}
+
+priv fn sip_key_test() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes(b"bloodglass-index")
+}
+
+priv fn sip_key() -> std.crypto.SipKey needs { std.sys.Random } {
+    try { std.crypto.SipKey.random()? } catch {
+        std.os.Errno { .. } => sip_key_test()
+    }
+}
+
+priv fn empty_index(vault_root: str, cache_path: str) -> VaultIndex needs { std.sys.Random } {
+    let key = sip_key()
+    VaultIndex {
+        vault_root: vault_root.clone()
+        cache_path: cache_path.clone()
+        notes: []
+        by_path: std.SecureMap.with_key(key)
+        by_title: std.SecureMap.with_key(key)
+        by_alias: std.SecureMap.with_key(key)
+        by_tag: std.SecureMap.with_key(key)
+        by_id_pos: std.Map.new()
+        switch_labels: []
+        switch_paths: []
+        switch_kinds: []
+        skipped: []
+        sip_key: key
+    }
+}
+
+/// Default cache path: `~/.cache/bloodglass/<vault-hash>/index.sqlite`.
+pub fn default_cache_path(vault_root: str) -> str needs { std.sys.Env } fails { VaultError } {
+    let cache = std.sys.cache_dir() ?? ""
+    if cache.is_empty() { fail VaultError.Io { msg: "no cache dir" } }
+    let digest = std.hash.blake3(std.bytes.of_str(vault_root))
+    let bytes: Vec<u8> = []
+    for i in 0..16 { bytes.push(digest[i]) }
+    let hash = std.text.to_hex(bytes)
+    let dir = std.path.join(cache, "bloodglass")
+    let own_dir = std.path.join(dir, hash)
+    // The number goes up when the parser reads notes in a new way, so no old answer is reused.
+    std.path.join(own_dir, "index.sqlite")
+}
+
+priv fn ensure_schema() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("
+CREATE TABLE IF NOT EXISTS notes (
+  id INTEGER PRIMARY KEY,
+  rel_path TEXT UNIQUE NOT NULL,
+  title TEXT NOT NULL,
+  mtime_ns INTEGER NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  hash TEXT NOT NULL,
+  word_count INTEGER NOT NULL,
+  frontmatter_json TEXT NOT NULL,
+  body_text TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS aliases (
+  note_id INTEGER NOT NULL,
+  alias TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tags (
+  note_id INTEGER NOT NULL,
+  tag TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS links (
+  src_note_id INTEGER NOT NULL,
+  raw_target TEXT NOT NULL,
+  dst_note_id INTEGER,
+  anchor TEXT NOT NULL,
+  line_no INTEGER NOT NULL,
+  context TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS headings (
+  note_id INTEGER NOT NULL,
+  level INTEGER NOT NULL,
+  text TEXT NOT NULL,
+  line_no INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_links_dst ON links(dst_note_id);
+CREATE INDEX IF NOT EXISTS idx_links_src ON links(src_note_id);
+CREATE INDEX IF NOT EXISTS idx_tags_tag ON tags(tag);
+CREATE INDEX IF NOT EXISTS idx_tags_note ON tags(note_id);
+CREATE INDEX IF NOT EXISTS idx_aliases_alias ON aliases(alias);
+CREATE INDEX IF NOT EXISTS idx_aliases_note ON aliases(note_id);
+CREATE INDEX IF NOT EXISTS idx_headings_note ON headings(note_id);
+")?
+}
+
+priv fn stem_of(rel: str) -> str {
+    let name = try { std.path.file_name(rel)? } catch { NotFound => rel.clone() }
+    if name.ends_with(".md") && name.len() > 3 {
+        name[0..(name.len() - 3)].clone()
+    } else {
+        name
+    }
+}
+
+priv fn title_of(parsed: ParsedNote, rel: str) -> str {
+    if !parsed.title.is_empty() { parsed.title.clone() } else { stem_of(rel) }
+}
+
+priv fn push_id(mut m: std.SecureMap<str, Vec<u64>>, key: str, id: u64) {
+    if m.get_view_str(key) is .Some(ids) {
+        let copy = ids.to_owned()
+        copy.push(id)
+        m.insert(key.clone(), copy)
+    } else {
+        let ids: Vec<u64> = [id]
+        m.insert(key.clone(), ids)
+    }
+}
+
+priv fn push_switch(mut labels: Vec<str>, mut paths: Vec<str>, mut kinds: Vec<str>, label: str, path: str, kind: str) {
+    labels.push(label.clone())
+    paths.push(path.clone())
+    kinds.push(kind.clone())
+}
+
+priv fn drop_id(ids: Vec<u64>, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in ids {
+        if x != id { out.push(x) }
+    }
+    out
+}
+
+priv fn drop_map_id(mut m: std.SecureMap<str, Vec<u64>>, key: str, id: u64) {
+    if m.get_view_str(key) is .Some(ids) {
+        let next = drop_id(ids.to_owned(), id)
+        if next.len() == 0 {
+            let _ = m.remove(key)
+        } else {
+            m.insert(key.clone(), move next)
+        }
+    }
+}
+
+priv fn drop_switch_path(move idx: VaultIndex, path: str) -> VaultIndex {
+    let i: u64 = 0
+    while i < idx.switch_paths.len() {
+        if idx.switch_paths[i] == path {
+            let _ = idx.switch_labels.swap_remove(i) ?? ""
+            let _ = idx.switch_paths.swap_remove(i) ?? ""
+            let _ = idx.switch_kinds.swap_remove(i) ?? ""
+        } else {
+            i += 1
+        }
+    }
+    idx
+}
+
+priv fn unindex_note(move idx: VaultIndex, note: IndexedNote) -> VaultIndex {
+    let _ = idx.by_path.remove(note.rel_path.clone())
+    drop_map_id(mut idx.by_title, std.text.lower(note.title), note.id)
+    drop_map_id(mut idx.by_title, std.text.lower(stem_of(note.rel_path)), note.id)
+    for a in note.aliases {
+        drop_map_id(mut idx.by_alias, std.text.lower(a), note.id)
+    }
+    for t in note.tags {
+        drop_map_id(mut idx.by_tag, t, note.id)
+    }
+    idx = drop_switch_path(move idx, note.rel_path)
+    idx
+}
+
+priv fn index_note_at(move idx: VaultIndex, pos: u64) -> VaultIndex {
+    let id = idx.notes[pos].id
+    idx.by_id_pos.insert(id, pos)
+    idx.by_path.insert(idx.notes[pos].rel_path.clone(), id)
+    push_id(mut idx.by_title, std.text.lower(idx.notes[pos].title), id)
+    push_id(mut idx.by_title, std.text.lower(stem_of(idx.notes[pos].rel_path)), id)
+    push_switch(mut idx.switch_labels, mut idx.switch_paths, mut idx.switch_kinds, idx.notes[pos].title, idx.notes[pos].rel_path, "title")
+    push_switch(mut idx.switch_labels, mut idx.switch_paths, mut idx.switch_kinds, idx.notes[pos].rel_path, idx.notes[pos].rel_path, "path")
+    for a in idx.notes[pos].aliases {
+        push_id(mut idx.by_alias, std.text.lower(a), id)
+        push_switch(mut idx.switch_labels, mut idx.switch_paths, mut idx.switch_kinds, a, idx.notes[pos].rel_path, "alias")
+    }
+    for t in idx.notes[pos].tags {
+        push_id(mut idx.by_tag, t, id)
+    }
+    for h in idx.notes[pos].headings {
+        push_switch(mut idx.switch_labels, mut idx.switch_paths, mut idx.switch_kinds, h.text, idx.notes[pos].rel_path, "heading")
+    }
+    idx
+}
+
+priv fn rebuild_maps(move idx: VaultIndex) -> VaultIndex {
+    idx.by_path = std.SecureMap.with_key(idx.sip_key)
+    idx.by_title = std.SecureMap.with_key(idx.sip_key)
+    idx.by_alias = std.SecureMap.with_key(idx.sip_key)
+    idx.by_tag = std.SecureMap.with_key(idx.sip_key)
+    idx.by_id_pos = std.Map.new()
+    idx.switch_labels = []
+    idx.switch_paths = []
+    idx.switch_kinds = []
+    for i in 0..idx.notes.len() {
+        let id = idx.notes[i].id
+        idx.by_id_pos.insert(id, i)
+        idx.by_path.insert(idx.notes[i].rel_path.clone(), id)
+        push_id(mut idx.by_title, std.text.lower(idx.notes[i].title), id)
+        push_id(mut idx.by_title, std.text.lower(stem_of(idx.notes[i].rel_path)), id)
+        push_switch(mut idx.switch_labels, mut idx.switch_paths, mut idx.switch_kinds, idx.notes[i].title, idx.notes[i].rel_path, "title")
+        push_switch(mut idx.switch_labels, mut idx.switch_paths, mut idx.switch_kinds, idx.notes[i].rel_path, idx.notes[i].rel_path, "path")
+        for a in idx.notes[i].aliases {
+            push_id(mut idx.by_alias, std.text.lower(a), id)
+            push_switch(mut idx.switch_labels, mut idx.switch_paths, mut idx.switch_kinds, a, idx.notes[i].rel_path, "alias")
+        }
+        for t in idx.notes[i].tags {
+            push_id(mut idx.by_tag, t, id)
+        }
+        for h in idx.notes[i].headings {
+            push_switch(mut idx.switch_labels, mut idx.switch_paths, mut idx.switch_kinds, h.text, idx.notes[i].rel_path, "heading")
+        }
+    }
+    idx
+}
+
+priv fn push_group_str(mut groups: std.Map<i64, Vec<str>>, key: i64, value: str) {
+    if groups.get_cloned(key) is .Some(xs) {
+        xs.push(value.clone())
+        groups.insert(key, xs)
+    } else {
+        let xs: Vec<str> = [value.clone()]
+        groups.insert(key, xs)
+    }
+}
+
+priv fn load_from_db() -> Vec<IndexedNote> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<NoteRow>("SELECT id, rel_path, title, mtime_ns, size_bytes, hash, word_count, body_text FROM notes ORDER BY id", [])?
+    let alias_rows = sql.query_as<AliasRow>("SELECT note_id, alias FROM aliases", [])?
+    let tag_rows = sql.query_as<TagRow>("SELECT note_id, tag FROM tags", [])?
+    let heading_rows = sql.query_as<HeadingRow>("SELECT note_id, level, text, line_no FROM headings", [])?
+    let link_rows = sql.query_as<LinkRow>("SELECT src_note_id, raw_target, COALESCE(dst_note_id, -1) AS dst_note_id, anchor, line_no, context FROM links", [])?
+    let aliases_by: std.Map<i64, Vec<str>> = std.Map.new()
+    for a in alias_rows { push_group_str(mut aliases_by, a.note_id, a.alias) }
+    let tags_by: std.Map<i64, Vec<str>> = std.Map.new()
+    for t in tag_rows { push_group_str(mut tags_by, t.note_id, t.tag) }
+    let headings_by: std.Map<i64, Vec<Heading>> = std.Map.new()
+    for h in heading_rows {
+        let item = Heading { level: h.level.to_u64(), text: h.text.clone(), line_no: h.line_no.to_u64() }
+        if headings_by.get_cloned(h.note_id) is .Some(xs) {
+            xs.push(item)
+            headings_by.insert(h.note_id, xs)
+        } else {
+            headings_by.insert(h.note_id, [item])
+        }
+    }
+    let links_by: std.Map<i64, Vec<WikiLink>> = std.Map.new()
+    for l in link_rows {
+        let heading: Option<str> = if l.anchor.is_empty() { .None } else { .Some(l.anchor.clone()) }
+        let item = WikiLink {
+            raw_target: l.raw_target.clone()
+            alias: .None
+            heading
+            line_no: l.line_no.to_u64()
+            context: l.context.clone()
+        }
+        if links_by.get_cloned(l.src_note_id) is .Some(xs) {
+            xs.push(item)
+            links_by.insert(l.src_note_id, xs)
+        } else {
+            links_by.insert(l.src_note_id, [item])
+        }
+    }
+    let notes: Vec<IndexedNote> = []
+    for r in rows {
+        notes.push(IndexedNote {
+            id: r.id.to_u64()
+            rel_path: r.rel_path.clone()
+            title: r.title.clone()
+            mtime_ns: r.mtime_ns
+            size_bytes: r.size_bytes.to_u64()
+            hash: r.hash.clone()
+            word_count: r.word_count.to_u64()
+            body: r.body_text.clone()
+            title_lower: std.text.lower(r.title)
+            body_lower: std.text.lower(r.body_text)
+            aliases: aliases_by.get_cloned(r.id) ?? []
+            tags: tags_by.get_cloned(r.id) ?? []
+            headings: headings_by.get_cloned(r.id) ?? []
+            links: links_by.get_cloned(r.id) ?? []
+        })
+    }
+    notes
+}
+
+priv fn delete_note_rows(id: i64) -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM aliases WHERE note_id = ?", [sql.int(id)])?
+    sql.exec("DELETE FROM tags WHERE note_id = ?", [sql.int(id)])?
+    sql.exec("DELETE FROM links WHERE src_note_id = ?", [sql.int(id)])?
+    sql.exec("DELETE FROM headings WHERE note_id = ?", [sql.int(id)])?
+    sql.exec("DELETE FROM notes WHERE id = ?", [sql.int(id)])?
+    ()
+}
+
+priv fn insert_parsed(rel: str, mtime_ns: i64, size_bytes: u64, parsed: ParsedNote) -> i64 needs { sql.Db } fails { sql.Error } {
+    let title = title_of(parsed, rel)
+    let inserted = sql.returning_one<IdRow>(
+        "INSERT INTO notes(rel_path, title, mtime_ns, size_bytes, hash, word_count, frontmatter_json, body_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        [sql.text(rel), sql.text(title), sql.int(mtime_ns), sql.int(size_bytes.to_i64()), sql.text(parsed.hash), sql.int(parsed.word_count.to_i64()), sql.text(parsed.frontmatter_json), sql.text(parsed.body)]
+    )?
+    let id = inserted.id
+    for a in parsed.aliases {
+        sql.exec("INSERT INTO aliases(note_id, alias) VALUES (?, ?)", [sql.int(id), sql.text(a)])?
+    }
+    for t in parsed.tags {
+        sql.exec("INSERT INTO tags(note_id, tag) VALUES (?, ?)", [sql.int(id), sql.text(t)])?
+    }
+    for h in parsed.headings {
+        sql.exec("INSERT INTO headings(note_id, level, text, line_no) VALUES (?, ?, ?, ?)", [sql.int(id), sql.int(h.level.to_i64()), sql.text(h.text), sql.int(h.line_no.to_i64())])?
+    }
+    id
+}
+
+priv fn update_parsed(id: i64, rel: str, mtime_ns: i64, size_bytes: u64, parsed: ParsedNote) -> () needs { sql.Db } fails { sql.Error } {
+    let title = title_of(parsed, rel)
+    sql.exec(
+        "UPDATE notes SET title = ?, mtime_ns = ?, size_bytes = ?, hash = ?, word_count = ?, frontmatter_json = ?, body_text = ? WHERE id = ?",
+        [sql.text(title), sql.int(mtime_ns), sql.int(size_bytes.to_i64()), sql.text(parsed.hash), sql.int(parsed.word_count.to_i64()), sql.text(parsed.frontmatter_json), sql.text(parsed.body), sql.int(id)]
+    )?
+    sql.exec("DELETE FROM aliases WHERE note_id = ?", [sql.int(id)])?
+    sql.exec("DELETE FROM tags WHERE note_id = ?", [sql.int(id)])?
+    sql.exec("DELETE FROM headings WHERE note_id = ?", [sql.int(id)])?
+    sql.exec("DELETE FROM links WHERE src_note_id = ?", [sql.int(id)])?
+    for a in parsed.aliases {
+        sql.exec("INSERT INTO aliases(note_id, alias) VALUES (?, ?)", [sql.int(id), sql.text(a)])?
+    }
+    for t in parsed.tags {
+        sql.exec("INSERT INTO tags(note_id, tag) VALUES (?, ?)", [sql.int(id), sql.text(t)])?
+    }
+    for h in parsed.headings {
+        sql.exec("INSERT INTO headings(note_id, level, text, line_no) VALUES (?, ?, ?, ?)", [sql.int(id), sql.int(h.level.to_i64()), sql.text(h.text), sql.int(h.line_no.to_i64())])?
+    }
+}
+
+priv fn flush_link_batch(mut sql_text: str, mut params: Vec<sql.Val>) -> () needs { sql.Db } fails { sql.Error } {
+    if params.len() == 0 { return }
+    sql.exec(sql_text, params.view_of())?
+    sql_text = ""
+    params.clear()
+}
+
+priv fn push_link_row(mut sql_text: str, mut params: Vec<sql.Val>, src_id: i64, raw_target: str, dst: Option<u64>, anchor: str, line_no: u64, context: str) {
+    if params.len() == 0 {
+        sql_text.push("INSERT INTO links(src_note_id, raw_target, dst_note_id, anchor, line_no, context) VALUES ")
+    } else {
+        sql_text.push(",")
+    }
+    sql_text.push("(?, ?, ?, ?, ?, ?)")
+    params.push(sql.int(src_id))
+    params.push(sql.text(raw_target))
+    if dst is .Some(id) {
+        params.push(sql.int(id.to_i64()))
+    } else {
+        params.push(sql.null())
+    }
+    params.push(sql.text(anchor))
+    params.push(sql.int(line_no.to_i64()))
+    params.push(sql.text(context))
+}
+
+priv fn flush_exec(mut sql_text: str, mut params: Vec<sql.Val>) -> () needs { sql.Db } fails { sql.Error } {
+    if params.len() == 0 { return }
+    sql.exec(sql_text, params.view_of())?
+    sql_text = ""
+    params.clear()
+}
+
+priv fn flush_pending(pending: Vec<PendingNote>) -> std.SecureMap<str, i64> needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let ids: std.SecureMap<str, i64> = std.SecureMap.with_key(sip_key())
+    if pending.len() == 0 { return ids }
+    let sql_text = ""
+    let params: Vec<sql.Val> = []
+    let batch: u64 = 0
+    for p in pending {
+        if batch == 0 {
+            sql_text = "INSERT INTO notes(rel_path, title, mtime_ns, size_bytes, hash, word_count, frontmatter_json, body_text) VALUES "
+        } else {
+            sql_text.push(",")
+        }
+        sql_text.push("(?, ?, ?, ?, ?, ?, ?, ?)")
+        params.push(sql.text(p.rel))
+        params.push(sql.text(title_of(p.parsed, p.rel)))
+        params.push(sql.int(p.mtime_ns))
+        params.push(sql.int(p.size_bytes.to_i64()))
+        params.push(sql.text(p.parsed.hash))
+        params.push(sql.int(p.parsed.word_count.to_i64()))
+        params.push(sql.text(p.parsed.frontmatter_json))
+        params.push(sql.text(p.parsed.body))
+        batch += 1
+        if batch >= 250 {
+            sql.exec(sql_text, params.view_of())?
+            sql_text = ""
+            params.clear()
+            batch = 0
+        }
+    }
+    if batch > 0 {
+        sql.exec(sql_text, params.view_of())?
+    }
+    let id_rows = sql.query_as<RelIdRow>("SELECT id, rel_path FROM notes", [])?
+    for r in id_rows { ids.insert(r.rel_path.clone(), r.id) }
+    let alias_sql = ""
+    let alias_params: Vec<sql.Val> = []
+    let tag_sql = ""
+    let tag_params: Vec<sql.Val> = []
+    let head_sql = ""
+    let head_params: Vec<sql.Val> = []
+    let link_sql = ""
+    let link_params: Vec<sql.Val> = []
+    for p in pending {
+        let id = if ids.get_view_str(p.rel) is .Some(v) { v.to_owned() } else { -1 }
+        if id < 0 { fail sql.Error.NotFound }
+        for a in p.parsed.aliases {
+            if alias_params.len() == 0 {
+                alias_sql = "INSERT INTO aliases(note_id, alias) VALUES "
+            } else {
+                alias_sql.push(",")
+            }
+            alias_sql.push("(?, ?)")
+            alias_params.push(sql.int(id))
+            alias_params.push(sql.text(a))
+            if alias_params.len() >= 400 { flush_exec(mut alias_sql, mut alias_params)? }
+        }
+        for t in p.parsed.tags {
+            if tag_params.len() == 0 {
+                tag_sql = "INSERT INTO tags(note_id, tag) VALUES "
+            } else {
+                tag_sql.push(",")
+            }
+            tag_sql.push("(?, ?)")
+            tag_params.push(sql.int(id))
+            tag_params.push(sql.text(t))
+            if tag_params.len() >= 400 { flush_exec(mut tag_sql, mut tag_params)? }
+        }
+        for h in p.parsed.headings {
+            if head_params.len() == 0 {
+                head_sql = "INSERT INTO headings(note_id, level, text, line_no) VALUES "
+            } else {
+                head_sql.push(",")
+            }
+            head_sql.push("(?, ?, ?, ?)")
+            head_params.push(sql.int(id))
+            head_params.push(sql.int(h.level.to_i64()))
+            head_params.push(sql.text(h.text))
+            head_params.push(sql.int(h.line_no.to_i64()))
+            if head_params.len() >= 400 { flush_exec(mut head_sql, mut head_params)? }
+        }
+        for l in p.parsed.links {
+            let anchor = l.heading ?? ""
+            push_link_row(mut link_sql, mut link_params, id, l.raw_target, .None, anchor, l.line_no, l.context)
+            if link_params.len() >= 1200 { flush_link_batch(mut link_sql, mut link_params)? }
+        }
+    }
+    flush_exec(mut alias_sql, mut alias_params)?
+    flush_exec(mut tag_sql, mut tag_params)?
+    flush_exec(mut head_sql, mut head_params)?
+    flush_link_batch(mut link_sql, mut link_params)?
+    ids
+}
+
+priv fn skip_rel(rel: str) -> bool {
+    let parts = rel.replace("\\", "/").split("/")
+    for p in parts {
+        if std.text.eq_ignore_ascii_case(p, ".git") || std.text.eq_ignore_ascii_case(p, ".obsidian") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_md(vault_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let opts = walk.Options.new([vault_root.clone()])
+    // Obsidian shows Git-ignored notes, so Bloodglass does too. Hidden folders stay out.
+    opts.no_ignore = true
+    let w = walk.Walk.new(opts)
+    let out: Vec<str> = []
+    loop {
+        let next = walk.Walk.next(mut w)
+        if next is .None { break out }
+        let .Some(ent) = next else { break out }
+        if ent.kind is .File && ent.rel.ends_with(".md") && !skip_rel(ent.rel) {
+            out.push(ent.rel.clone())
+        }
+    }
+}
+
+priv enum NoteFile {
+    Text { text: str, mtime_ns: i64, size_bytes: u64 }
+    Bad { mtime_ns: i64, size_bytes: u64, not_text: bool }
+    Gone
+}
+
+priv fn read_note_file(abs: str) -> NoteFile needs { std.sys.Fs } {
+    let .Some(st) = stat_opt(abs) else {
+        return if exists_or_unknown(abs) { NoteFile.Bad { mtime_ns: 0, size_bytes: 0, not_text: false } } else { NoteFile.Gone }
+    }
+    try {
+        NoteFile.Text { text: std.sys.Fs.read_text(abs)?, mtime_ns: st.modified.ns, size_bytes: st.len }
+    } catch {
+        std.Malformed { .. } => NoteFile.Bad { mtime_ns: st.modified.ns, size_bytes: st.len, not_text: true }
+        std.sys.IoError { .. } => {
+            if exists_or_unknown(abs) { NoteFile.Bad { mtime_ns: st.modified.ns, size_bytes: st.len, not_text: false } } else { NoteFile.Gone }
+        }
+    }
+}
+
+/// Index a vault into SQLite and memory. `cache_path` may be explicit for tests.
+///
+/// A note that cannot be read does not stop the others. It is left out and listed in `skipped`.
+pub fn index_vault(vault_root: str, cache_path: str) -> VaultIndex needs { std.sys.Fs, std.sys.Random, sql.Db } fails { std.sys.IoError, sql.Error } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(cache_path)?) } catch { NotFound => .None }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() && !std.sys.Fs.exists(parent)? {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    ensure_schema()?
+    let files = collect_md(vault_root)
+    let existing = sql.query_as<NoteRow>("SELECT id, rel_path, title, mtime_ns, size_bytes, hash, word_count, body_text FROM notes", [])?
+    let existing_pos: std.SecureMap<str, u64> = std.SecureMap.with_key(sip_key())
+    for i in 0..existing.len() {
+        existing_pos.insert(existing[i].rel_path.clone(), i)
+    }
+    let seen: Vec<str> = []
+    let pending: Vec<PendingNote> = []
+    let stale: Vec<i64> = []
+    let skipped: Vec<SkippedNote> = []
+    for rel in files {
+        seen.push(rel.clone())
+        let abs = std.path.join(vault_root, rel)
+        let found_id: i64 = -1
+        let same = false
+        if existing_pos.get_view_str(rel) is .Some(at) {
+            let e = existing[at.to_owned()]
+            found_id = e.id
+            if stat_opt(abs) is .Some(st) {
+                same = e.mtime_ns == st.modified.ns && e.size_bytes.to_u64() == st.len
+            }
+        }
+        if same { continue }
+        if found_id >= 0 { stale.push(found_id) }
+        match read_note_file(abs) {
+            .Text { text, mtime_ns, size_bytes } => {
+                pending.push(PendingNote { rel: rel.clone(), mtime_ns, size_bytes, parsed: parse_note(text) })
+            }
+            .Bad { mtime_ns, size_bytes, not_text } => {
+                skipped.push(SkippedNote { rel_path: rel.clone(), mtime_ns, size_bytes, not_text })
+            }
+            .Gone => ()
+        }
+    }
+    let seen_set: std.SecureMap<str, bool> = std.SecureMap.with_key(sip_key())
+    for s in seen { seen_set.insert(s.clone(), true) }
+    for e in existing {
+        if seen_set.get_view_str(e.rel_path) is .None {
+            stale.push(e.id)
+        }
+    }
+    let cold = existing.len() == 0
+    sql.tx_write<i64> { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            for id in stale { delete_note_rows(id)? }
+            let _ = flush_pending(pending)?
+            0
+        }
+    }?
+    let idx = empty_index(vault_root, cache_path)
+    if cold {
+        let id_rows = sql.query_as<RelIdRow>("SELECT id, rel_path FROM notes", [])?
+        let id_of: std.SecureMap<str, i64> = std.SecureMap.with_key(idx.sip_key)
+        for r in id_rows { id_of.insert(r.rel_path.clone(), r.id) }
+        for p in pending {
+            let id = if id_of.get_view_str(p.rel) is .Some(v) { v.to_owned() } else { 0 }
+            idx.notes.push(note_from_parsed(id.to_u64(), p.rel, p.mtime_ns, p.size_bytes, p.parsed))
+        }
+    } else {
+        idx.notes = load_from_db()?
+    }
+    idx = rebuild_maps(move idx)
+    idx = resolve_index_links(move idx)?
+    idx.skipped = skipped
+    idx
+}
+
+priv fn note_from_parsed(id: u64, rel: str, mtime_ns: i64, size_bytes: u64, parsed: ParsedNote) -> IndexedNote {
+    IndexedNote {
+        id
+        rel_path: rel.clone()
+        title: title_of(parsed, rel)
+        mtime_ns
+        size_bytes
+        hash: parsed.hash.clone()
+        word_count: parsed.word_count
+        body: parsed.body.clone()
+        title_lower: std.text.lower(title_of(parsed, rel))
+        body_lower: std.text.lower(parsed.body)
+        aliases: parsed.aliases.clone()
+        tags: parsed.tags.clone()
+        headings: parsed.headings.clone()
+        links: parsed.links.clone()
+    }
+}
+
+priv fn drop_note(move idx: VaultIndex, rel_path: str) -> VaultIndex {
+    let found: Option<u64> = .None
+    for i in 0..idx.notes.len() {
+        if idx.notes[i].rel_path == rel_path {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(i) {
+        let gone_id = idx.notes[i].id
+        let _ = idx.notes.try_remove(i)
+        let _ = idx.by_id_pos.remove(gone_id)
+        for j in i..idx.notes.len() {
+            idx.by_id_pos.insert(idx.notes[j].id, j)
+        }
+    }
+    idx
+}
+
+priv fn find_note_pos(idx: VaultIndex, rel_path: str) -> Option<u64> {
+    if idx.by_path.get_view_str(rel_path) is .Some(id) {
+        if idx.by_id_pos.get_view(id.to_owned()) is .Some(pos) {
+            return .Some(pos.to_owned())
+        }
+    }
+    for i in 0..idx.notes.len() {
+        if idx.notes[i].rel_path == rel_path { return .Some(i) }
+    }
+    .None
+}
+
+/// Store one parsed note in the cache, then in memory. The cache goes first and the path alone
+/// picks the old note, so a failed write leaves `idx` as it was and no other note is touched.
+priv fn apply_note(mut idx: VaultIndex, rel_path: str, mtime_ns: i64, size_bytes: u64, parsed: ParsedNote) -> () needs { sql.Db } fails { sql.Error } {
+    let id = sql.tx_write<i64> { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let old = sql.scalar_opt<i64>("SELECT id FROM notes WHERE rel_path = ?", [sql.text(rel_path)])?
+            let id = if old is .Some(existing) {
+                update_parsed(existing, rel_path, mtime_ns, size_bytes, parsed)?
+                existing
+            } else {
+                insert_parsed(rel_path, mtime_ns, size_bytes, parsed)?
+            }
+            persist_note_links(idx, id.to_u64(), rel_path, parsed.links)?
+            id
+        }
+    }?
+    let note = note_from_parsed(id.to_u64(), rel_path, mtime_ns, size_bytes, parsed)
+    let pos = idx.notes.len()
+    if find_note_pos(idx, rel_path) is .Some(at) {
+        let prev = idx.notes[at].clone()
+        let _ = idx.by_id_pos.remove(prev.id)
+        idx = unindex_note(move idx, prev)
+        idx.notes[at] = move note
+        pos = at
+    } else {
+        idx.notes.push(move note)
+    }
+    idx = index_note_at(move idx, pos)
+}
+
+/// Drop one note from the cache, then from memory. The path alone picks the note.
+priv fn forget_note(mut idx: VaultIndex, rel_path: str) -> () needs { sql.Db } fails { sql.Error } {
+    sql.tx_write<i64> { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let old = sql.scalar_opt<i64>("SELECT id FROM notes WHERE rel_path = ?", [sql.text(rel_path)])?
+            if old is .Some(id) { delete_note_rows(id)? }
+            0
+        }
+    }?
+    if find_note_pos(idx, rel_path) is .Some(at) {
+        let prev = idx.notes[at].clone()
+        idx = unindex_note(move idx, prev)
+        idx = drop_note(move idx, rel_path)
+    }
+}
+
+/// Read one file again and store the result. A file that cannot be read leaves the index and goes on
+/// the skipped list. Nothing on disk changes.
+priv fn load_note(mut idx: VaultIndex, rel_path: str) -> () needs { std.sys.Fs, sql.Db } fails { sql.Error } {
+    let file = read_note_file(std.path.join(idx.vault_root, rel_path))
+    if file is .Text { text, mtime_ns, size_bytes } {
+        apply_note(mut idx, rel_path, mtime_ns, size_bytes, parse_note(text))?
+    } else {
+        forget_note(mut idx, rel_path)?
+    }
+    let skipped: Vec<SkippedNote> = []
+    for s in idx.skipped {
+        if s.rel_path != rel_path { skipped.push(s.clone()) }
+    }
+    if file is .Bad { mtime_ns, size_bytes, not_text } {
+        skipped.push(SkippedNote { rel_path: rel_path.clone(), mtime_ns, size_bytes, not_text })
+    }
+    idx.skipped = skipped
+}
+
+/// The skipped files that a path or a name could mean.
+pub fn find_skipped(idx: VaultIndex, path_or_name: str) -> Vec<SkippedNote> {
+    let with_md = path_or_name.clone()
+    with_md.push(".md")
+    let key = std.text.lower(strip_md(path_or_name))
+    let out: Vec<SkippedNote> = []
+    for s in idx.skipped {
+        if s.rel_path == path_or_name || s.rel_path == with_md { return [s.clone()] }
+        if std.text.lower(stem_of(s.rel_path)) == key { out.push(s.clone()) }
+    }
+    out
+}
+
+/// One sentence for people and tools: which file was skipped, and why.
+pub fn skipped_text(s: SkippedNote) -> str {
+    let path = s.rel_path
+    if s.not_text {
+        "skipped $path: it is not UTF-8 text. Save it as UTF-8 to use it."
+    } else {
+        "skipped $path: it cannot be opened."
+    }
+}
+
+/// Re-index a single relative Markdown path.
+pub fn reindex_file(move idx: VaultIndex, rel_path: str) -> VaultIndex needs { std.sys.Fs, sql.Db } fails { VaultError, sql.Error } {
+    if skip_rel(rel_path) { fail VaultError.Forbidden }
+    load_note(mut idx, rel_path)?
+    idx
+}
+
+/// Above this many changed files, one pass over the cache is cheaper than one write per file.
+const REFRESH_ONE_BY_ONE: u64 = 50
+
+priv fn stat_opt(abs: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat(abs)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn exists_or_unknown(abs: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(abs)? } catch { std.sys.IoError { .. } => true }
+}
+
+/// True when a skipped file is still not readable. The time and size answer this for a file that is
+/// not text. A file that did not open is tried again, because a new permission changes neither.
+priv fn still_bad(abs: str, old: SkippedNote) -> bool needs { std.sys.Fs } {
+    if old.not_text {
+        let .Some(st) = stat_opt(abs) else { return false }
+        return st.modified.ns == old.mtime_ns && st.len == old.size_bytes
+    }
+    read_note_file(abs) is .Bad { not_text: false, .. }
+}
+
+/// Bring the index up to date with files changed outside Bloodglass. Returns how many notes changed.
+///
+/// Compares each file's time and size with the index, and reads only the files that differ. A file
+/// that cannot be read goes on the skipped list until it can be read again. When the vault folder itself is missing, for example on
+/// a drive that is not mounted, the index stays as it is.
+pub fn refresh_index(mut idx: VaultIndex) -> u64 needs { std.sys.Fs, std.sys.Random, sql.Db } fails { sql.Error } {
+    if stat_opt(idx.vault_root) is .None { return 0 }
+    let known = Vec.filled<bool>(idx.notes.len(), false)
+    let matched: u64 = 0
+    let changed: Vec<str> = []
+    let skipped_at: std.SecureMap<str, u64> = std.SecureMap.with_key(idx.sip_key)
+    for i in 0..idx.skipped.len() { skipped_at.insert(idx.skipped[i].rel_path.clone(), i) }
+    let still_skipped: Vec<SkippedNote> = []
+    for rel in collect_md(idx.vault_root) {
+        if skipped_at.get_view_str(rel) is .Some(at) {
+            let old = idx.skipped[at.to_owned()].clone()
+            if still_bad(std.path.join(idx.vault_root, rel), old) {
+                still_skipped.push(old)
+                continue
+            }
+        }
+        let .Some(st) = stat_opt(std.path.join(idx.vault_root, rel)) else { continue }
+        if find_note_pos(idx, rel) is .Some(pos) {
+            known[pos] = true
+            matched += 1
+            if idx.notes[pos].mtime_ns == st.modified.ns && idx.notes[pos].size_bytes == st.len { continue }
+        }
+        changed.push(rel.clone())
+    }
+    idx.skipped = still_skipped
+    let gone: Vec<str> = []
+    if matched < idx.notes.len() {
+        for i in 0..idx.notes.len() {
+            if known[i] { continue }
+            let rel = idx.notes[i].rel_path.clone()
+            // A file the walk missed but that is still on disk stays in the index, but
+            // on a disk that ignores letter case a renamed note also answers to its old name.
+            let renamed = false
+            for c in changed {
+                if std.text.eq_ignore_ascii_case(c, rel) { renamed = true }
+            }
+            let abs = std.path.join(idx.vault_root, rel)
+            if renamed || !exists_or_unknown(abs) {
+                gone.push(rel)
+            } else if stat_opt(abs) is .Some(st) {
+                if idx.notes[i].mtime_ns != st.modified.ns || idx.notes[i].size_bytes != st.len { changed.push(rel) }
+            }
+        }
+    }
+    let total = gone.len() + changed.len()
+    if total > REFRESH_ONE_BY_ONE {
+        let next: Option<VaultIndex> = try { .Some(index_vault(idx.vault_root, idx.cache_path)?) } catch {
+            std.sys.IoError { .. } => .None
+            _ => ?
+        }
+        if next is .Some(fresh) {
+            idx = fresh
+            return total
+        }
+    }
+    for rel in gone { forget_note(mut idx, rel)? }
+    for rel in changed { load_note(mut idx, rel)? }
+    total
+}
+
+/// Open or create the SQLite cache and index the vault.
+pub fn open_and_index(vault_root: str, cache_path: Option<str>) -> VaultIndex needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { VaultError, std.sys.IoError, sql.Error } {
+    let root = vault_dir(vault_root)?
+    let path = if cache_path is .Some(p) { p } else { default_cache_path(root)? }
+    provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions {}) } {
+        index_vault(root, path)?
+    }
+}

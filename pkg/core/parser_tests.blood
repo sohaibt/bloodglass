@@ -1,0 +1,58 @@
+namespace bloodglass.core
+
+test "parser extracts frontmatter, links, tags, headings" {
+    let src = "---\ntitle: Hello\ntags:\n  - alpha\n  - nest/one\naliases:\n  - Hi\ncustom: keep-me\ncreated: 2026-01-01\n---\n# Title\nSee [[Note]] and [[Note|Alias]] and [[Note#Head]] and [[folder/Note#Head|A]].\nBody #beta and #nest/two\n```\n#not-a-tag [[Nope]]\n```\nInline `#code` and #gamma.\n"
+    let p = parse_note(src)
+    assert p.title == "Hello"
+    assert p.aliases.contains("Hi")
+    assert p.tags.contains("alpha")
+    assert p.tags.contains("nest/one")
+    assert p.tags.contains("beta")
+    assert p.tags.contains("nest/two")
+    assert p.tags.contains("gamma")
+    assert !p.tags.contains("not-a-tag")
+    assert !p.tags.contains("code")
+    assert p.frontmatter_json.contains("\"custom\":\"keep-me\"")
+    assert p.frontmatter_json.contains("\"tags\":[\"alpha\",\"nest/one\"]")
+    assert p.links.len() == 4
+    assert p.links[0].raw_target == "Note"
+    assert p.links[1].alias is .Some(_)
+    assert p.links[2].heading is .Some(_)
+    assert p.headings.len() >= 1
+    assert p.word_count > 0
+}
+
+test "parser reads crlf frontmatter" {
+    let src = "---\r\ntitle: Win\r\ncustom: yes\r\n---\r\nBody\r\n"
+    let p = parse_note(src)
+    assert p.newline is .Crlf
+    assert p.title == "Win"
+    assert p.frontmatter_json.contains("\"custom\":\"yes\"")
+}
+
+test "tags follow Obsidian: any language, no bare numbers, no URL fragments" {
+    let p = parse_note("#café #كتاب، #日本語 #y2026 #2026 https://x.dev/a#frag word#glued (#paren) #end.\n")
+    assert p.tags == ["café", "كتاب", "日本語", "y2026", "end"]
+}
+
+test "a table link with an escaped bar keeps its target" {
+    let p = parse_note("| [[Note\\|name]] |\n")
+    assert p.links[0].raw_target == "Note"
+    assert (p.links[0].alias ?? "") == "name"
+}
+
+test "inline triple backticks do not start a code block" {
+    let p = parse_note("```x``` is code\n# Real\n[[Link]]\n")
+    assert p.headings.len() == 1
+    assert p.links.len() == 1
+}
+
+test "nested frontmatter becomes nested json" {
+    let p = parse_note("---\nauthors:\n  - name: Ann\nempty: []\n---\n")
+    assert p.frontmatter_json == "{\"authors\":[{\"name\":\"Ann\"}],\"empty\":[]}"
+}
+
+test "a yaml alias is not followed into a list, so it cannot grow without end" {
+    let p = parse_note("---\none: &one yes\na: &a [x, x]\nb: &b [*a, *a]\nc: [*b, *b, *one]\n---\n")
+    assert p.frontmatter_json == "{\"one\":\"yes\",\"a\":[\"x\",\"x\"],\"b\":[\"\",\"\"],\"c\":[\"\",\"\",\"yes\"]}"
+}

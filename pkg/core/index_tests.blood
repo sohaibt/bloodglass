@@ -1,0 +1,198 @@
+namespace bloodglass.core
+
+priv fn write_note(root: str, rel: str, body: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, rel)
+    let parent = try { std.path.parent(path)? } catch { NotFound => root.clone() }
+    if !std.sys.Fs.exists(parent)? { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.write_text(path, body)?
+}
+
+test "index, resolve, search, graph, and reindex" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("cache/index.sqlite")?
+        std.sys.Fs.make_dir_all(vault)?
+        write_note(vault, "Alpha.md", "---\ntitle: Alpha\naliases:\n  - A1\ntags:\n  - core\ncustom: keep\n---\n# Alpha\nLink to [[Beta]] and [[Missing]].\nSee Beta later.\n")?
+        write_note(vault, "notes/Beta.md", "---\ntitle: Beta\n---\n# Beta\nBack to [[Alpha|A]].\n#core\n")?
+        write_note(vault, "notes/deep/Beta.md", "---\ntitle: Other\n---\nFar beta.\n")?
+        std.sys.Fs.make_dir_all(std.path.join(vault, ".obsidian"))?
+        std.sys.write_text(std.path.join(vault, ".obsidian/app.json"), "{}")?
+        let idx = open_and_index(vault, .Some(cache.clone()))?
+        assert idx.notes.len() == 3
+        assert lookup_note(idx, "Alpha") is .Some(_)
+        assert lookup_note(idx, "A1") is .Some(_)
+        let alpha = lookup_note(idx, "Alpha.md")
+        let .Some(a) = alpha else { fail NotFound {} }
+        let dst = resolve_link(idx, a.rel_path, "Beta")
+        assert dst is .Some(_)
+        if dst is .Some(id) {
+            let n = lookup_note(idx, "notes/Beta.md")
+            assert n is .Some(_)
+            if n is .Some(beta) { assert beta.id == id }
+        }
+        let ghost = resolve_link(idx, a.rel_path, "Missing")
+        assert ghost is .None
+        let backs = list_backlinks(idx, "Beta")
+        assert backs.len() >= 1
+        let outs = outgoing_links(idx, "Alpha")
+        assert outs.len() >= 2
+        let neigh = graph_neighbors(idx, "Alpha", 1)?
+        assert neigh.len() >= 2
+        let hits = quick_switch(idx, "alp", 8)
+        assert hits.len() >= 1
+        let found = search_notes(idx, "Back", .None, 8)
+        assert found.len() >= 1
+        let tagged = search_notes(idx, "Beta", .Some("core"), 8)
+        assert tagged.len() >= 1
+        let tags = list_tags(idx)
+        assert tags.len() >= 1
+        let unlinked = unlinked_mentions(idx, "Beta")
+        assert unlinked.len() >= 1
+        let neigh2 = graph_neighbors(idx, "Alpha", 2)?
+        assert neigh2.len() >= 2
+        write_note(vault, "Alpha.md", "---\ntitle: Alpha\ncustom: keep\n---\nUpdated [[Beta]]\n")?
+        provide { sql.sqlite.Open(cache, sql.sqlite.OpenOptions {}) } {
+            let idx2 = reindex_file(idx, "Alpha.md")?
+            let found2 = search_notes(idx2, "Updated", .None, 8)
+            assert found2.len() >= 1
+            let nodes = layout_seed([1, 2, 3])
+            let edges = layout_edges(idx2, .None)
+            let stepped = layout_step(nodes, edges, 10000.0)
+            assert stepped.len() == 3
+        }
+        assert std.sys.Fs.exists(std.path.join(vault, ".obsidian/app.json"))?
+    }
+}
+
+test "append_note_indexed resolves nested titles and frontmatter json escapes" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass3")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("index.sqlite")?
+        std.sys.Fs.make_dir_all(vault)?
+        write_note(vault, "notes/Alpha.md", "---\ntitle: Alpha\ncustom: \"say \\\"hi\\\" \\\\ path\"\n---\n# Alpha\nBody\n")?
+        let idx = open_and_index(vault, .Some(cache.clone()))?
+        append_note_indexed(idx, "Alpha", .None, "More\n")?
+        let text = std.sys.Fs.read_text(std.path.join(vault, "notes/Alpha.md"))?
+        assert text.contains("More")
+        provide { sql.sqlite.Open(cache, sql.sqlite.OpenOptions {}) } {
+            let raw = sql.scalar<str>("SELECT frontmatter_json FROM notes WHERE rel_path = ?", [sql.text("notes/Alpha.md")])?
+            let doc = std.json.Doc.parse(raw)?
+            let root = doc.root()
+            let custom = root.get("custom")
+            assert custom is .Some(_)
+            if custom is .Some(node) {
+                let val = node.as_str()
+                assert val is .Some(_)
+                if val is .Some(s) {
+                    assert s.contains("hi")
+                    assert s.contains("\\")
+                }
+            }
+        }
+    }
+}
+
+test "incremental cache skips unchanged files" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass2")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("index.sqlite")?
+        std.sys.Fs.make_dir_all(vault)?
+        write_note(vault, "One.md", "# One\nHello\n")?
+        let idx = open_and_index(vault, .Some(cache.clone()))?
+        assert idx.notes.len() == 1
+        let idx2 = open_and_index(vault, .Some(cache))?
+        assert idx2.notes.len() == 1
+        assert idx2.notes[0].hash == idx.notes[0].hash
+    }
+}
+
+test "append_note_indexed refuses a name that fits two notes" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-ambiguous")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("index.sqlite")?
+        std.sys.Fs.make_dir_all(vault)?
+        write_note(vault, "daily/Today.md", "# Projects\nToday\n")?
+        write_note(vault, "work/Projects.md", "List\n")?
+        let idx = open_and_index(vault, .Some(cache))?
+        let refused = try { append_note_indexed(idx, "Projects", .None, "NEW\n")?; false } catch {
+            VaultError.BadInput => true
+            VaultError.Escape | VaultError.Forbidden | VaultError.Missing | VaultError.Exists | VaultError.NoSection => false
+            VaultError.Io { .. } => false
+            std.sys.IoError { .. } => false
+            std.Malformed { .. } => false
+        }
+        assert refused
+        assert std.sys.Fs.read_text(std.path.join(vault, "daily/Today.md"))? == "# Projects\nToday\n"
+        assert std.sys.Fs.read_text(std.path.join(vault, "work/Projects.md"))? == "List\n"
+        append_note_indexed(idx, "work/Projects.md", .None, "NEW\n")?
+        assert std.sys.Fs.read_text(std.path.join(vault, "work/Projects.md"))? == "List\nNEW\n"
+        assert std.sys.Fs.read_text(std.path.join(vault, "daily/Today.md"))? == "# Projects\nToday\n"
+    }
+}
+
+test "a vault path is made canonical, and a missing folder is refused" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-root")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        std.sys.Fs.make_dir_all(vault)?
+        std.sys.write_text(tmp.join("file")?, "x")?
+        std.sys.Fs.symlink(vault, tmp.join("link")?)?
+        let real = vault_dir(vault)?
+        assert vault_dir("$vault/")? == real
+        assert vault_dir(tmp.join("link")?)? == real
+        for bad in [tmp.join("nope")?, tmp.join("file")?] {
+            let refused = try { let _ = open_and_index(bad, .Some(tmp.join("c.sqlite")?))?; false } catch {
+                VaultError.Missing => true
+                _ => ?
+            }
+            assert refused
+        }
+        assert !std.sys.Fs.exists(tmp.join("nope")?)?
+    }
+}
+
+test "a write through a symlinked note keeps the link" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-link")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        std.sys.Fs.make_dir_all(vault)?
+        write_note(vault, "Real.md", "old\n")?
+        std.sys.Fs.symlink(std.path.join(vault, "Real.md"), std.path.join(vault, "Link.md"))?
+        append_note(vault, "Link.md", .None, "new\n")?
+        assert std.sys.Fs.read_text(std.path.join(vault, "Real.md"))? == "old\nnew\n"
+        assert std.sys.Fs.lstat(std.path.join(vault, "Link.md"))?.kind is .Symlink
+    }
+}
+
+test "a file name beats an alias, git-ignored notes count, and snippets stay short" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-names")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        std.sys.Fs.make_dir_all(std.path.join(vault, ".git"))?
+        write_note(vault, ".gitignore", "private/\n")?
+        write_note(vault, "private/Plan.md", "Secret plan\n")?
+        write_note(vault, "Other.md", "---\naliases: [Plan]\n---\nOther\n")?
+        let long = ""
+        for _i in 0..200 { long.push("日") }
+        write_note(vault, "Long.md", "${long}needle$long")?
+        let idx = open_and_index(vault, .Some(tmp.join("index.sqlite")?))?
+        assert idx.notes.len() == 3
+        let .Some(id) = resolve_link(idx, "Long.md", "Plan") else { fail NotFound {} }
+        assert path_by_id(idx, id) == "private/Plan.md"
+        assert read_targets(idx, "Plan") == ["private/Plan.md"]
+        let hits = search_notes(idx, "needle", .None, 5)
+        assert hits[0].snippet.contains("needle")
+        assert hits[0].snippet.len() <= 160
+    }
+}

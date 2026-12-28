@@ -1,0 +1,91 @@
+namespace bloodglass
+
+priv fn tag_color(tag: str, dark: bool) -> ui.Color {
+    let h = std.hash.blake3(std.bytes.of_str(tag))
+    let r = 80 + (h[0] % 140)
+    let g = 80 + (h[1] % 140)
+    let b = 80 + (h[2] % 140)
+    if dark {
+        ui.Color.srgb(r, g, b, 1.0)
+    } else {
+        ui.Color.srgb(r / 2, g / 2, b / 2, 1.0)
+    }
+}
+
+priv fn path_of(app: App, id: u64) -> str {
+    for n in app.idx.notes {
+        if n.id == id { return n.rel_path.clone() }
+    }
+    ""
+}
+
+/// Blue for links and for notes without a tag.
+priv fn link_color(app: App) -> ui.Color {
+    if app.dark { ui.Color.srgb(120, 180, 255, 1.0) } else { ui.Color.srgb(30, 80, 160, 1.0) }
+}
+
+priv fn node_color(app: App, id: u64) -> ui.Color {
+    let path = path_of(app, id)
+    if !path.is_empty() && bloodglass.core.lookup_note(app.idx, path) is .Some(n) {
+        if n.tags.len() > 0 { return tag_color(n.tags[0], app.dark) }
+    }
+    link_color(app)
+}
+
+priv fn find_node(layout: Vec<bloodglass.core.LayoutNode>, id: u64) -> Option<bloodglass.core.LayoutNode> {
+    for n in layout {
+        if n.id == id { return .Some(n) }
+    }
+    .None
+}
+
+/// Paint the knowledge graph: edges, tag-colored nodes, hover ring.
+pub fn paint_graph(app: App, mut ctx: ui.canvas.Ctx) {
+    let ink = if app.dark { ui.Color.srgb(180, 180, 190, 0.7) } else { ui.Color.srgb(60, 60, 70, 0.7) }
+    let stroke = ui.canvas.StrokeStyle.plain(ink)
+    let cx = 320.0 + app.pan_x
+    let cy = 240.0 + app.pan_y
+    let ids: Vec<u64> = []
+    for n in app.layout { ids.push(n.id) }
+    let edges = bloodglass.core.layout_edges(app.idx, .Some(ids))
+    for e in edges {
+        if find_node(app.layout, e.0) is .Some(a) && find_node(app.layout, e.1) is .Some(b) {
+            let p0 = ui.canvas.Pt.new(cx + a.pos.x * app.zoom, cy + a.pos.y * app.zoom)
+            let p1 = ui.canvas.Pt.new(cx + b.pos.x * app.zoom, cy + b.pos.y * app.zoom)
+            ctx.line(p0, p1, stroke)
+        }
+    }
+    for node in app.layout {
+        let p = ui.canvas.Pt.new(cx + node.pos.x * app.zoom, cy + node.pos.y * app.zoom)
+        let col = node_color(app, node.id)
+        let ring = ui.canvas.StrokeStyle.plain(col)
+        ctx.arc(p, 8.0, 0.0, 6.283185, ring)
+        ctx.arc(p, 5.0, 0.0, 6.283185, ring)
+        if app.hover_id == node.id {
+            let hi = ui.canvas.StrokeStyle.plain(ui.Color.srgb(255, 220, 80, 1.0))
+            ctx.arc(p, 12.0, 0.0, 6.283185, hi)
+        }
+    }
+}
+
+/// Graph canvas with pan, zoom, hover, and click-to-open.
+pub fn draw_graph_pane(app: App, mut v: ui.View<Msg>) {
+    v.row("graph-tools", ui.Box { gap: 6.0 }) { mut v =>
+        v.button("local", if app.graph_local { "Global" } else { "Local" }, Msg.ToggleLocalGraph)
+        v.label(if app.graph_local { "Local graph" } else { "Global graph" })
+    }
+    v.canvas_static("graph", ui.Size { w: 640.0, h: 480.0 }, { mut ctx => paint_graph(app, mut ctx) })
+    v.on_drag { ev =>
+        if ev.kind is .Move { .Some(Msg.GraphPan { dx: ev.dx, dy: ev.dy }) } else { .None }
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Wheel { dx: _, dy, precise: _ } => .Send(Msg.GraphZoom { delta: dy * 0.05 }),
+            .Down { button: _, clicks: _ } => .Send(Msg.GraphClick { x: ev.x, y: ev.y }),
+            .Move => {
+                if graph_hit(app, ev.x, ev.y) is .Some(id) { .Send(Msg.GraphHover { id }) } else { .Pass }
+            }
+            _ => .Pass
+        }
+    }
+}

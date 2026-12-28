@@ -1,0 +1,38 @@
+{
+  "$schema": "https://raw.githubusercontent.com/hashgraph-online/awesome-blood/main/schema/blood-resource-v1.1.0.schema.json",
+  "specVersion": "1.1.0",
+  "name": "Bloodglass",
+  "version": "0.1.0",
+  "kind": "cli-tool",
+  "summary": "Fast MCP server, CLI, and native read-only viewer for Obsidian-compatible Markdown vaults, written in Blood.",
+  "url": "https://github.com/sohaibt/bloodglass",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sohaibt/bloodglass"
+  },
+  "license": "MIT",
+  "blood": {
+    "minVersion": "0.0.25",
+    "testedVersions": ["0.0.25"],
+    "notes": "Built and tested against Blood 0.0.25. Blood is pre-alpha."
+  },
+  "platforms": ["macos", "linux"],
+  "maturity": "experimental",
+  "topics": ["obsidian", "markdown", "mcp", "desktop", "notes"],
+  "maintainers": [{ "github": "sohaibt" }],
+  "usage": {
+    "summary": "Build the bloodglass binary, then open a vault folder or run the MCP stdio server.",
+    "commands": [
+      { "label": "Build", "command": "blood build bloodglass.main --release -o build/bloodglass" },
+      { "label": "Open vault", "command": "./build/bloodglass /path/to/vault" },
+      { "label": "MCP server", "command": "./build/bloodglass mcp /path/to/vault --read-only" }
+    ]
+  },
+  "safety": {
+    "notes": [
+      "Blood 0.0.25 is pre-alpha. Keep vaults in Git or backups.",
+      "Bloodglass never writes inside .obsidian/ and stores its index cache outside the vault.",
+      "The MCP server can run with --read-only to block create_note and append_note."
+    ]
+  }
+}

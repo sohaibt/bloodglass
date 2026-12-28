@@ -1,0 +1,506 @@
+namespace bloodglass.core
+
+/// Original line ending style of a note.
+@derive(Copy, Eq)
+pub enum Newline {
+    Lf
+    Crlf
+}
+
+/// One `[[wikilink]]` found in a note body.
+pub struct WikiLink {
+    pub raw_target: str
+    pub alias: Option<str>
+    pub heading: Option<str>
+    pub line_no: u64
+    pub context: str
+}
+
+/// One ATX heading (H1-H6).
+pub struct Heading {
+    pub level: u64
+    pub text: str
+    pub line_no: u64
+}
+
+/// Parsed Markdown note. Frontmatter raw text is kept verbatim for save.
+pub struct ParsedNote {
+    pub title: str
+    pub tags: Vec<str>
+    pub aliases: Vec<str>
+    pub created: Option<str>
+    pub updated: Option<str>
+    /// The frontmatter as one JSON object. Lists stay lists, and every scalar is a string.
+    pub frontmatter_json: str
+    pub frontmatter_raw: str
+    pub body: str
+    pub newline: Newline
+    pub links: Vec<WikiLink>
+    pub headings: Vec<Heading>
+    pub word_count: u64
+    pub hash: str
+    pub source: str
+}
+
+/// Detect `\r\n` vs `\n` from the original bytes.
+pub fn detect_newline(src: str) -> Newline {
+    if src.contains("\r\n") { .Crlf } else { .Lf }
+}
+
+/// Join lines with the original newline style.
+pub fn join_lines(lines: Vec<str>, nl: Newline) -> str {
+    let sep = if nl is .Crlf { "\r\n" } else { "\n" }
+    std.text.join(lines, sep)
+}
+
+priv fn strip_cr(line: str) -> str {
+    if line.ends_with("\r") {
+        let n = line.len()
+        if n == 0 { line.clone() } else { line[0..(n - 1)].clone() }
+    } else {
+        line.clone()
+    }
+}
+
+priv fn content_hash(src: str) -> str {
+    let digest = std.hash.blake3(std.bytes.of_str(src))
+    let v: Vec<u8> = []
+    for i in 0..32 {
+        v.push(digest[i])
+    }
+    std.text.to_hex(v)
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn is_tag_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '/'
+}
+
+/// Letters of any language and emoji belong to a tag. Spaces and punctuation end it.
+priv fn is_wide_tag_char(c: std.text.Char) -> bool {
+    if std.text.is_whitespace(c) { return false }
+    let n: u32 = c
+    let latin_mark = n < 0xC0 && !std.text.is_alphanumeric(c)
+    let arabic_mark = n == 0x060C || n == 0x061B || n == 0x061F || n == 0x06D4
+    let general = (n >= 0x2000 && n <= 0x206F) || (n >= 0x2E00 && n <= 0x2E7F)
+    let cjk = (n >= 0x3000 && n <= 0x303F && !std.text.is_alphanumeric(c)) || (n >= 0xFF00 && n <= 0xFF0F)
+    !(latin_mark || arabic_mark || general || cjk)
+}
+
+/// Where the tag text that starts at `start` ends.
+priv fn tag_end(line: str, start: u64) -> u64 {
+    loop (e: u64 = start) {
+        if e >= line.len() { break e }
+        if line.byte(e) < 128 {
+            if !is_tag_char(line.byte(e)) { break e }
+            continue(e + 1)
+        }
+        let d = std.text.decode_char(line, e)
+        if !is_wide_tag_char(d.c) { break e }
+        continue(e + d.len)
+    }
+}
+
+/// Obsidian does not count a number such as `#1984` as a tag.
+priv fn is_number(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '9' { return false }
+    }
+    true
+}
+
+priv fn push_unique(mut xs: Vec<str>, item: str) {
+    if item.is_empty() { return }
+    if xs.contains(item) { return }
+    xs.push(item.clone())
+}
+
+priv fn yaml_scalar(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    yaml.Doc.as_str(doc, id) ?? ""
+}
+
+priv fn yaml_list(doc: yaml.Doc, id: yaml.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    let kind = yaml.Doc.kind(doc, id)
+    if kind is .Seq {
+        let n = yaml.Doc.child_count(doc, id)
+        for i in 0..n {
+            if yaml.Doc.at(doc, id, i) is .Some(child) {
+                let s = yaml_scalar(doc, child).trim()
+                if !s.is_empty() { out.push(s) }
+            }
+        }
+        return out
+    }
+    let raw = yaml_scalar(doc, id).trim()
+    if raw.is_empty() { return out }
+    if raw.starts_with("[") && raw.ends_with("]") && raw.len() >= 2 {
+        let inner = raw[1..(raw.len() - 1)].clone()
+        let parts = inner.split(",")
+        for p in parts {
+            let s = p.trim()
+            if !s.is_empty() { out.push(s) }
+        }
+        return out
+    }
+    let parts = raw.split(",")
+    if parts.len() > 1 {
+        for p in parts {
+            let s = p.trim()
+            if !s.is_empty() { out.push(s) }
+        }
+        return out
+    }
+    out.push(raw)
+    out
+}
+
+/// An alias to a list or map reads as "". Following it could grow without end in a hostile note.
+priv fn write_yaml(doc: yaml.Doc, node: yaml.NodeId, mut w: std.json.Writer) {
+    let kind = yaml.Doc.kind(doc, node)
+    if kind is .Seq {
+        w.begin_array()
+        for i in 0..yaml.Doc.child_count(doc, node) {
+            if yaml.Doc.at(doc, node, i) is .Some(child) { write_yaml(doc, child, mut w) }
+        }
+        w.end_array()
+    } else if kind is .Map {
+        w.begin_object()
+        for i in 0..yaml.Doc.pair_count(doc, node) {
+            if yaml.Doc.at(doc, node, i * 2) is .Some(k) && yaml.Doc.at(doc, node, i * 2 + 1) is .Some(v) {
+                w.key(yaml_scalar(doc, k))
+                write_yaml(doc, v, mut w)
+            }
+        }
+        w.end_object()
+    } else {
+        w.str(yaml_scalar(doc, yaml.Doc.resolve(doc, node) ?? node))
+    }
+}
+
+priv fn parse_frontmatter_yaml(yaml_text: str, mut json: str, mut tags: Vec<str>, mut aliases: Vec<str>) -> (str, Option<str>, Option<str>) {
+    let title = ""
+    let created: Option<str> = .None
+    let updated: Option<str> = .None
+    let parsed: Result<yaml.Doc, ()> = try { .Ok(yaml.parse(yaml_text)?) } catch { yaml.Error { .. } => .Err(()) }
+    if parsed is .Err(_) {
+        return (title, created, updated)
+    }
+    let .Ok(doc) = parsed else { return (title, created, updated) }
+    let .Some(root) = yaml.Doc.root_id(doc) else { return (title, created, updated) }
+    if !(yaml.Doc.kind(doc, root) is .Map) {
+        return (title, created, updated)
+    }
+    let w = std.json.Writer.new()
+    write_yaml(doc, root, mut w)
+    json = w.finish()
+    let kids = yaml.Doc.child_count(doc, root)
+    loop (i: u64 = 0, title: str = title, created: Option<str> = created, updated: Option<str> = updated) {
+        if i + 1 >= kids { break (title, created, updated) }
+        let key_id = yaml.Doc.at(doc, root, i)
+        let val_id = yaml.Doc.at(doc, root, i + 1)
+        if key_id is .Some(k) && val_id is .Some(v) {
+            let key = yaml_scalar(doc, k)
+            if key == "title" {
+                title = yaml_scalar(doc, v)
+            }
+            if key == "created" {
+                created = .Some(yaml_scalar(doc, v))
+            }
+            if key == "updated" {
+                updated = .Some(yaml_scalar(doc, v))
+            }
+            if key == "tags" {
+                let items = yaml_list(doc, v)
+                for t in items { push_unique(mut tags, t) }
+            }
+            if key == "aliases" || key == "alias" {
+                let items = yaml_list(doc, v)
+                for a in items { push_unique(mut aliases, a) }
+            }
+        }
+        continue(i + 2, title, created, updated)
+    }
+}
+
+/// The fence character, its count, and the text after it.
+priv fn fence_marker(line: str) -> Option<(u8, u64, str)> {
+    let t = line.trim()
+    if t.len() < 3 { return .None }
+    let b0 = t.byte(0)
+    if b0 != '`' && b0 != '~' { return .None }
+    let n = loop (n: u64 = 0) {
+        if n >= t.len() { break n }
+        if t.byte(n) != b0 { break n }
+        continue(n + 1)
+    }
+    let rest = t[n..t.len()].clone()
+    // A line such as ```code``` is inline code, not the start of a block.
+    if b0 == '`' && rest.contains("`") { return .None }
+    .Some((b0, n, rest))
+}
+
+priv fn heading_of(line: str, line_no: u64) -> Option<Heading> {
+    let s = strip_cr(line)
+    let i = loop (i: u64 = 0) {
+        if i >= s.len() { break i }
+        if !is_space(s.byte(i)) { break i }
+        if i >= 3 { break i }
+        continue(i + 1)
+    }
+    if i >= s.len() { return .None }
+    if i >= 3 && is_space(s.byte(0)) { return .None }
+    if s.byte(i) != '#' { return .None }
+    let level = loop (j: u64 = i, level: u64 = 0) {
+        if j >= s.len() { break level }
+        if s.byte(j) != '#' { break level }
+        if level >= 6 { break level }
+        continue(j + 1, level + 1)
+    }
+    if level == 0 || level > 6 { return .None }
+    let after = i + level
+    if after >= s.len() { return .None }
+    if s.byte(after) != ' ' && s.byte(after) != '\t' { return .None }
+    let text = s[after..s.len()].trim()
+    .Some(Heading { level, text, line_no })
+}
+
+priv fn scan_inline_code_mask(line: str) -> Vec<bool> {
+    let n = line.len()
+    let mask = Vec.filled<bool>(n, false)
+    loop (i: u64 = 0) {
+        if i >= n { break mask }
+        if line.byte(i) != '`' {
+            continue(i + 1)
+        }
+        let ticks = loop (j: u64 = i, ticks: u64 = 0) {
+            if j >= n { break ticks }
+            if line.byte(j) != '`' { break ticks }
+            continue(j + 1, ticks + 1)
+        }
+        let close = loop (k: u64 = i + ticks) {
+            if k >= n { break n }
+            if line.byte(k) == '`' {
+                let run = loop (m: u64 = k, run: u64 = 0) {
+                    if m >= n { break run }
+                    if line.byte(m) != '`' { break run }
+                    continue(m + 1, run + 1)
+                }
+                if run == ticks {
+                    break k
+                }
+                continue(k + run)
+            }
+            continue(k + 1)
+        }
+        if close < n {
+            for p in i..(close + ticks) {
+                if p < n { mask[p] = true }
+            }
+            continue(close + ticks)
+        }
+        continue(i + ticks)
+    }
+}
+
+priv fn parse_wikilink_inner(inner: str) -> (str, Option<str>, Option<str>) {
+    let alias: Option<str> = .None
+    let heading: Option<str> = .None
+    let target = inner.clone()
+    let bar_opt: Option<u64> = try { .Some(inner.find("|")?) } catch { NotFound => .None }
+    if bar_opt is .Some(bar) {
+        alias = .Some(inner[(bar + 1)..inner.len()].trim().clone())
+        // Inside a table the bar is written `\|`.
+        target = inner[0..bar].clone()
+        if target.ends_with("\\") { target = target[0..(target.len() - 1)].clone() }
+    }
+    let hash_opt: Option<u64> = try { .Some(target.find("#")?) } catch { NotFound => .None }
+    if hash_opt is .Some(hash) {
+        heading = .Some(target[(hash + 1)..target.len()].trim().clone())
+        target = target[0..hash].trim().clone()
+    } else {
+        target = target.trim().clone()
+    }
+    (target, alias, heading)
+}
+
+priv fn extract_links_and_tags(body: str, nl: Newline) -> (Vec<WikiLink>, Vec<str>, Vec<Heading>, u64) {
+    let links: Vec<WikiLink> = []
+    let tags: Vec<str> = []
+    let headings: Vec<Heading> = []
+    let raw_lines = body.split("\n")
+    let in_fence = false
+    let fence_ch: u8 = '`'
+    let fence_len: u64 = 0
+    let words: u64 = 0
+    loop (li: u64 = 0, in_fence: bool = in_fence, fence_ch: u8 = fence_ch, fence_len: u64 = fence_len, words: u64 = words) {
+        if li >= raw_lines.len() { break (links, tags, headings, words) }
+        let line = strip_cr(raw_lines[li])
+        let line_no = li + 1
+        if fence_marker(line) is .Some(mark) {
+            let ch = mark.0
+            let n = mark.1
+            if n >= 3 {
+                if !in_fence {
+                    in_fence = true
+                    fence_ch = ch
+                    fence_len = n
+                    continue(li + 1, in_fence, fence_ch, fence_len, words)
+                }
+                if in_fence && ch == fence_ch && n >= fence_len && mark.2.is_empty() {
+                    in_fence = false
+                    continue(li + 1, in_fence, fence_ch, fence_len, words)
+                }
+            }
+        }
+        if in_fence {
+            continue(li + 1, in_fence, fence_ch, fence_len, words)
+        }
+        if heading_of(line, line_no) is .Some(h) {
+            headings.push(h)
+        }
+        let mask = scan_inline_code_mask(line)
+        loop (i: u64 = 0) {
+            if i + 1 >= line.len() { break }
+            if mask[i] {
+                continue(i + 1)
+            }
+            if line.byte(i) == '[' && line.byte(i + 1) == '[' {
+                let close = loop (k: u64 = i + 2) {
+                    if k + 1 >= line.len() { break line.len() }
+                    if !mask[k] && line.byte(k) == ']' && line.byte(k + 1) == ']' {
+                        break k
+                    }
+                    continue(k + 1)
+                }
+                if close < line.len() {
+                    let inner = line[(i + 2)..close]
+                    let parsed = parse_wikilink_inner(inner)
+                    if !parsed.0.is_empty() {
+                        links.push(WikiLink {
+                            raw_target: parsed.0
+                            alias: parsed.1
+                            heading: parsed.2
+                            line_no
+                            context: line.clone()
+                        })
+                    }
+                    continue(close + 2)
+                }
+            }
+            continue(i + 1)
+        }
+        loop (i: u64 = 0) {
+            if i >= line.len() { break }
+            if mask[i] {
+                continue(i + 1)
+            }
+            if line.byte(i) == '#' {
+                let prev_ok = i == 0 || is_space(line.byte(i - 1))
+                if prev_ok && i + 1 < line.len() && line.byte(i + 1) != '/' {
+                    let end = tag_end(line, i + 1)
+                    if end > i + 1 {
+                        let tag = line[(i + 1)..end].clone()
+                        if !tag.ends_with("/") && !is_number(tag) {
+                            push_unique(mut tags, tag)
+                        }
+                    }
+                    continue(end)
+                }
+            }
+            continue(i + 1)
+        }
+        let added = loop (i: u64 = 0, in_word: bool = false, added: u64 = 0) {
+            if i >= line.len() { break added }
+            let b = line.byte(i)
+            let ws = b == ' ' || b == '\t'
+            if !ws && !in_word {
+                continue(i + 1, true, added + 1)
+            }
+            if ws {
+                continue(i + 1, false, added)
+            }
+            continue(i + 1, in_word, added)
+        }
+        continue(li + 1, in_fence, fence_ch, fence_len, words + added)
+    }
+}
+
+priv fn split_frontmatter(src: str) -> (str, str, str) {
+    let nl = detect_newline(src)
+    let sep = if nl is .Crlf { "\r\n" } else { "\n" }
+    let lines = src.split("\n")
+    if lines.len() == 0 { return ("", src.clone(), "") }
+    let first = strip_cr(lines[0])
+    if first != "---" { return ("", src.clone(), "") }
+    let close: Option<u64> = .None
+    for i in 1..lines.len() {
+        if strip_cr(lines[i]) == "---" {
+            close = .Some(i)
+            break
+        }
+    }
+    let .Some(end) = close else { return ("", src.clone(), "") }
+    let yaml_lines: Vec<str> = []
+    for i in 1..end {
+        yaml_lines.push(strip_cr(lines[i]))
+    }
+    let yaml_text = std.text.join(yaml_lines, "\n")
+    let raw_lines: Vec<str> = []
+    for i in 0..=end {
+        raw_lines.push(strip_cr(lines[i]))
+    }
+    let raw = join_lines(raw_lines, nl)
+    let body_lines: Vec<str> = []
+    if end + 1 < lines.len() {
+        for i in (end + 1)..lines.len() {
+            body_lines.push(strip_cr(lines[i]))
+        }
+    }
+    let body = if body_lines.is_empty() { "" } else { join_lines(body_lines, nl) }
+    let _ = sep
+    (raw, body, yaml_text)
+}
+
+/// Parse a Markdown note: frontmatter, wikilinks, tags, headings, hash.
+pub fn parse_note(src: str) -> ParsedNote {
+    let newline = detect_newline(src)
+    let split = split_frontmatter(src)
+    let frontmatter_raw = split.0
+    let body = split.1
+    let yaml_text = split.2
+    let frontmatter_json = "{}"
+    let tags: Vec<str> = []
+    let aliases: Vec<str> = []
+    let fm = parse_frontmatter_yaml(yaml_text, mut frontmatter_json, mut tags, mut aliases)
+    let extracted = extract_links_and_tags(body, newline)
+    for t in extracted.1 { push_unique(mut tags, t) }
+    let title = if !fm.0.is_empty() {
+        fm.0
+    } else {
+        let fallback = ""
+        if extracted.2.len() > 0 {
+            fallback = extracted.2[0].text.clone()
+        }
+        fallback
+    }
+    ParsedNote {
+        title
+        tags
+        aliases
+        created: fm.1
+        updated: fm.2
+        frontmatter_json
+        frontmatter_raw
+        body
+        newline
+        links: extracted.0
+        headings: extracted.2
+        word_count: extracted.3
+        hash: content_hash(src)
+        source: src.clone()
+    }
+}

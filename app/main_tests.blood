@@ -1,0 +1,8 @@
+namespace bloodglass
+
+test "help and version flags are recognized" {
+    assert help_text().contains("bloodglass mcp")
+    assert help_text().contains("--read-only")
+    assert help_text().contains("--headless-render")
+    assert VERSION == "0.1.0"
+}

@@ -1,0 +1,116 @@
+namespace bloodglass
+
+/// How one preview block is drawn.
+@derive(Copy, Eq)
+pub enum PreviewKind {
+    Heading { level: u64 }
+    Text
+    Code
+    Rule
+    Cells { header: bool }
+}
+
+/// One block of a rendered note. `link` is the first wikilink in it, or "".
+pub struct PreviewBlock {
+    pub kind: PreviewKind
+    pub depth: u64 = 0
+    pub quote: bool = false
+    pub marker: str = ""
+    pub text: str = ""
+    pub cells: Vec<str> = []
+    pub link: str = ""
+}
+
+/// `[[Note]]` reads as `Note`, and `[[Note|name]]` as `name`.
+priv fn show_wikilinks(text: str) -> str {
+    let parts = text.replace("![[", "[[").split("[[")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let close: Option<u64> = try { .Some(parts[i].find("]]")?) } catch { NotFound => .None }
+        if close is .Some(at) {
+            let names = parts[i][0..at].clone().split("|")
+            out.push(names[names.len() - 1])
+            out.push(parts[i][(at + 2)..parts[i].len()])
+        } else {
+            out.push("[[")
+            out.push(parts[i])
+        }
+    }
+    out
+}
+
+priv fn push_words(mut out: str, ev: md.Inline) {
+    match ev {
+        .Text { text } | .Code { text } | .Html { text } | .Autolink { text, .. } => out.push(std.text.from_utf8_lossy(text))
+        .Break { .. } => out.push("\n")
+        _ => ()
+    }
+}
+
+/// Inline Markdown as plain words.
+/// shortcut: bold, italic, and code lose their look, because Blood 0.0.25 draws one style per text box.
+priv fn plain(mut inlines: md.Inlines, raw: [u8], cell: bool) -> str {
+    let out = ""
+    if cell { inlines.parse_cell(raw) { ev => push_words(mut out, ev) } } else { inlines.parse(raw) { ev => push_words(mut out, ev) } }
+    show_wikilinks(out)
+}
+
+priv fn first_link(raw: str) -> str {
+    let links = bloodglass.core.parse_note(raw).links
+    if links.len() > 0 { links[0].raw_target.clone() } else { "" }
+}
+
+/// Turn a note into the blocks the preview draws. The frontmatter is left out.
+pub fn preview_blocks(src: str) -> Vec<PreviewBlock> {
+    let out: Vec<PreviewBlock> = []
+    let lists: Vec<u64> = []
+    let quotes: u64 = 0
+    let marker = ""
+    md.parse_events(bloodglass.core.parse_note(src).body, .Gfm) { batch, mut inlines =>
+        for ev in batch.events {
+            let depth = lists.len() + quotes
+            let quote = quotes > 0
+            match ev {
+                .Quote { count } => quotes += count
+                .EndQuote { count } => quotes -= count
+                .Item { kind, position, task } => {
+                    if position is .First { .. } { lists.push(if kind is .Ordered { start } { start } else { 0 }) }
+                    let at = lists.len() - 1
+                    marker = if kind is .Ordered { .. } { "${lists[at]}." } else { "\u{2022}" }
+                    if kind is .Ordered { .. } { lists[at] += 1 }
+                    if task is .Checked { marker = "[x]" }
+                    if task is .Unchecked { marker = "[ ]" }
+                }
+                .EndItem => marker = ""
+                .EndList { count, .. } => {
+                    marker = ""
+                    lists.truncate(lists.len() - count)
+                }
+                .Heading { level, text } => out.push(PreviewBlock { kind: .Heading { level }, depth, text: plain(mut inlines, text.slice(batch.text), false) })
+                .Para { text, .. } => {
+                    let raw = text.slice(batch.text)
+                    out.push(PreviewBlock { kind: .Text, depth, quote, marker, text: plain(mut inlines, raw, false), link: first_link(std.text.from_utf8_lossy(raw)) })
+                    marker = ""
+                }
+                .Code { text, .. } | .Raw { text } => out.push(PreviewBlock { kind: .Code, depth, text: std.text.from_utf8_lossy(text.slice(batch.text)).trim_end() })
+                .Rule => out.push(PreviewBlock { kind: .Rule, depth })
+                .Table { text, layout } => {
+                    let rows = std.text.from_utf8_lossy(text.slice(batch.text)).lines()
+                    for r in 0..rows.len() {
+                        // The second line only holds the dashes.
+                        if r == 1 { continue }
+                        let spans: Vec<md.Span> = []
+                        let line = std.bytes.of_str(rows[r])
+                        md.split_table_row(line.view_of(), mut spans)
+                        let cells: Vec<str> = []
+                        for i in 0..(layout.end - layout.start) {
+                            cells.push(if i < spans.len() { plain(mut inlines, spans[i].slice(line.view_of()), true) } else { "" })
+                        }
+                        out.push(PreviewBlock { kind: .Cells { header: r == 0 }, depth, cells })
+                    }
+                }
+            }
+        }
+    }
+    out
+}

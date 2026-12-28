@@ -1,0 +1,39 @@
+namespace bloodglass.bench
+
+test "generator is deterministic and skips fake tags in fences" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-bench")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let a = tmp.join("a")?
+        let b = tmp.join("b")?
+        generate_vault(a, 8, 3, 42)?
+        generate_vault(b, 8, 3, 42)?
+        let rel = synthetic_rel(3)
+        let left = std.sys.Fs.read_text(std.path.join(a, rel))?
+        let right = std.sys.Fs.read_text(std.path.join(b, rel))?
+        assert left == right
+        assert left.contains("title: Note 3")
+        assert left.contains("[[Note")
+        assert left.contains("#fake-tag")
+        assert left.contains("```mermaid")
+        let parsed = bloodglass.core.parse_note(left)
+        assert !parsed.tags.contains("fake-tag")
+        assert parsed.tags.contains("live/tag")
+        assert parsed.links.len() == 3
+    }
+}
+
+test "tiny bench report has measured fields" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-bench-run")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let work = tmp.join("work")?
+        let report = run(6, 2, 7, .None, work)?
+        assert report.notes == 6
+        assert report.cold_index_ms >= 0.0
+        let md = report_markdown(report)
+        assert md.contains("cold_index_ms")
+        let js = report_json(report)
+        assert js.contains("mcp_search_p95_ms")
+    }
+}

@@ -1,0 +1,23 @@
+namespace bloodglass
+
+/// Wait up to `wait_ms` for changes made outside Bloodglass, pick them up, and show the new text when the open note changed.
+pub fn poll_watch(move app: App, mut w: watch.Watch, wait_ms: u64) -> App needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, sql.Db } {
+    if !bloodglass.mcp.vault_changed(mut w, wait_ms) { return app }
+    let keep = app.clone()
+    try {
+        if bloodglass.core.refresh_index(mut app.idx)? == 0 { return app }
+        if bloodglass.core.lookup_note(app.idx, app.current) is .Some(n) && n.rel_path == app.current {
+            app = open_note(move app, n.rel_path)?
+        }
+        app = refresh_layout(move app)
+        app.status = if app.idx.skipped.len() > 0 { skipped_status(app.idx) } else { "Updated" }
+        app
+    } catch {
+        bloodglass.core.VaultError.Escape | bloodglass.core.VaultError.Forbidden | bloodglass.core.VaultError.Missing | bloodglass.core.VaultError.Exists | bloodglass.core.VaultError.BadInput | bloodglass.core.VaultError.NoSection => keep
+        bloodglass.core.VaultError.Io { .. } => keep
+        std.sys.IoError { .. } => keep
+        std.Malformed { .. } => keep
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.Usage | sql.Error.Internal => keep
+        sql.Error.Syntax { .. } | sql.Error.MigrationMismatch { .. } => keep
+    }
+}

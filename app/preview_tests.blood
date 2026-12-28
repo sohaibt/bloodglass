@@ -1,0 +1,15 @@
+namespace bloodglass
+
+test "the preview renders Markdown and does not print its marks" {
+    let b = preview_blocks("---\ntitle: T\n---\n# Head\nSome **bold** and `code`, see [[Beta|the beta]].\n\n3. three\n4. four\n   - [x] done\n\n> quoted\n\n| a | b |\n|---|---|\n| [[X\\|y]] | 2 |\n\n```\n**raw**\n```\n---\n")
+    let text: Vec<str> = []
+    for x in b { text.push("${x.marker}|${x.text}|${std.text.join(x.cells, ",")}") }
+    assert text == ["|Head|", "|Some bold and code, see the beta.|", "3.|three|", "4.|four|", "[x]|done|", "|quoted|", "||a,b", "||y,2", "|**raw**|", "||"]
+    assert b[0].kind is .Heading { level: 1 }
+    assert b[1].link == "Beta"
+    assert b[3].depth == 1 && b[4].depth == 2
+    assert b[5].quote
+    assert b[6].kind is .Cells { header: true }
+    assert b[8].kind is .Code
+    assert b[9].kind is .Rule
+}

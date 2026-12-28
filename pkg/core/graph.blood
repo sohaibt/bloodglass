@@ -1,0 +1,470 @@
+namespace bloodglass.core
+
+/// Resolved outgoing or incoming link.
+pub struct ResolvedLink {
+    pub src_id: u64
+    pub src_path: str
+    pub raw_target: str
+    pub dst_id: Option<u64>
+    pub dst_path: Option<str>
+    pub anchor: Option<str>
+    pub line_no: u64
+    pub snippet: str
+}
+
+/// Unlinked mention of a note title or alias.
+pub struct UnlinkedMention {
+    pub src_id: u64
+    pub src_path: str
+    pub line_no: u64
+    pub snippet: str
+}
+
+/// Graph neighborhood node.
+pub struct NeighborNode {
+    pub id: u64
+    pub rel_path: str
+    pub title: str
+    pub depth: u64
+}
+
+/// Force-layout body used by the GPU canvas.
+@derive(Copy)
+pub struct LayoutNode {
+    pub id: u64
+    pub pos: math.Vec2
+    pub vel: math.Vec2
+}
+
+priv fn strip_md(s: str) -> str {
+    if s.ends_with(".md") && s.len() > 3 {
+        s[0..(s.len() - 3)].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn path_depth(p: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..p.len() {
+        if p.byte(i) == '/' { n += 1 }
+    }
+    n
+}
+
+priv fn folder_of(rel: str) -> str {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(rel)?) } catch { NotFound => .None }
+    parent_opt ?? ""
+}
+
+priv fn closeness(src: str, cand: str) -> u64 {
+    let sf = folder_of(src)
+    let cf = folder_of(cand)
+    if sf == cf { return 0 }
+    if cf.is_empty() { return 1 }
+    if sf.starts_with(cf) || cf.starts_with(sf) { return 2 }
+    3 + path_depth(cand)
+}
+
+priv fn better_candidate(src: str, a: str, b: str) -> bool {
+    let ca = closeness(src, a)
+    let cb = closeness(src, b)
+    if ca != cb { return ca < cb }
+    let da = path_depth(a)
+    let db = path_depth(b)
+    if da != db { return da < db }
+    if a.len() != b.len() { return a.len() < b.len() }
+    a < b
+}
+
+priv fn note_by_id(idx: VaultIndex, id: u64) -> Option<IndexedNote> {
+    if idx.by_id_pos.get_view(id) is .Some(pos) {
+        let i = pos.to_owned()
+        if i < idx.notes.len() { return .Some(idx.notes[i].clone()) }
+    }
+    .None
+}
+
+/// The path of a note by id, or "" when there is none.
+pub fn path_by_id(idx: VaultIndex, id: u64) -> str {
+    if node_index(idx, id) is .Some(i) && i < idx.notes.len() { idx.notes[i].rel_path.clone() } else { "" }
+}
+
+priv fn pick_best(idx: VaultIndex, src_path: str, ids: Vec<u64>) -> Option<u64> {
+    if ids.len() == 0 { return .None }
+    if ids.len() == 1 { return .Some(ids[0]) }
+    let best = ids[0]
+    let best_path = path_by_id(idx, best)
+    for i in 1..ids.len() {
+        let path = path_by_id(idx, ids[i])
+        if better_candidate(src_path, path, best_path) {
+            best = ids[i]
+            best_path = path
+        }
+    }
+    .Some(best)
+}
+
+/// Notes whose file name is `key`, else notes with that alias, else notes with that title.
+priv fn ids_for_name(idx: VaultIndex, key: str) -> Vec<u64> {
+    let titled: Vec<u64> = if idx.by_title.get_view_str(key) is .Some(ids) { ids.to_owned() } else { [] }
+    let named: Vec<u64> = []
+    for id in titled {
+        if !named.contains(id) && std.text.lower(stem_of(path_by_id(idx, id))) == key { named.push(id) }
+    }
+    if named.len() > 0 { return named }
+    if idx.by_alias.get_view_str(key) is .Some(ids) { return ids.to_owned() }
+    titled
+}
+
+/// Obsidian-style wikilink resolution: path, relative, closest file name, alias, title, else ghost.
+pub fn resolve_link(idx: VaultIndex, src_path: str, raw_target: str) -> Option<u64> {
+    let target = strip_md(raw_target.trim().clone())
+    if target.is_empty() { return .None }
+    let as_path = target.clone()
+    as_path.push(".md")
+    if idx.by_path.get_view_str(as_path.clone()) is .Some(id) {
+        return .Some(id.to_owned())
+    }
+    if idx.by_path.get_view_str(target.clone()) is .Some(id) {
+        return .Some(id.to_owned())
+    }
+    let folder = folder_of(src_path)
+    if !folder.is_empty() {
+        let rel = std.path.join(folder, as_path)
+        if idx.by_path.get_view_str(rel) is .Some(id) {
+            return .Some(id.to_owned())
+        }
+    }
+    pick_best(idx, src_path, ids_for_name(idx, std.text.lower(target)))
+}
+
+priv fn persist_note_links(idx: VaultIndex, src_id: u64, src_path: str, links: Vec<WikiLink>) -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM links WHERE src_note_id = ?", [sql.int(src_id.to_i64())])?
+    let sql_text = ""
+    let params: Vec<sql.Val> = []
+    for l in links {
+        let dst = resolve_link(idx, src_path, l.raw_target)
+        let anchor = l.heading ?? ""
+        push_link_row(mut sql_text, mut params, src_id.to_i64(), l.raw_target, dst, anchor, l.line_no, l.context)
+        if params.len() >= 1200 {
+            flush_link_batch(mut sql_text, mut params)?
+        }
+    }
+    flush_link_batch(mut sql_text, mut params)?
+}
+
+/// Resolve every link and persist dst_note_id (NULL for ghosts).
+pub fn resolve_index_links(move idx: VaultIndex) -> VaultIndex needs { sql.Db } fails { sql.Error } {
+    sql.tx_write<i64> { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            sql.exec("DELETE FROM links", [])?
+            let sql_text = ""
+            let params: Vec<sql.Val> = []
+            for i in 0..idx.notes.len() {
+                let src_id = idx.notes[i].id
+                let src_path = idx.notes[i].rel_path.clone()
+                for l in idx.notes[i].links {
+                    let dst = resolve_link(idx, src_path, l.raw_target)
+                    let anchor = l.heading ?? ""
+                    push_link_row(mut sql_text, mut params, src_id.to_i64(), l.raw_target, dst, anchor, l.line_no, l.context)
+                    if params.len() >= 480 {
+                        flush_link_batch(mut sql_text, mut params)?
+                    }
+                }
+            }
+            flush_link_batch(mut sql_text, mut params)?
+            0
+        }
+    }?
+    idx
+}
+
+/// Linked mentions pointing at a note.
+pub fn list_backlinks(idx: VaultIndex, path_or_title: str) -> Vec<ResolvedLink> {
+    let target = lookup_note(idx, path_or_title)
+    let .Some(dst) = target else { return [] }
+    let out: Vec<ResolvedLink> = []
+    for n in idx.notes {
+        for l in n.links {
+            let resolved = resolve_link(idx, n.rel_path, l.raw_target)
+            if resolved is .Some(id) && id == dst.id {
+                out.push(ResolvedLink {
+                    src_id: n.id
+                    src_path: n.rel_path.clone()
+                    raw_target: l.raw_target.clone()
+                    dst_id: .Some(dst.id)
+                    dst_path: .Some(dst.rel_path.clone())
+                    anchor: l.heading.clone()
+                    line_no: l.line_no
+                    snippet: l.context.clone()
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Outgoing links from a note, including ghosts.
+pub fn outgoing_links(idx: VaultIndex, path_or_title: str) -> Vec<ResolvedLink> {
+    let target = lookup_note(idx, path_or_title)
+    let .Some(src) = target else { return [] }
+    let out: Vec<ResolvedLink> = []
+    for l in src.links {
+        let dst = resolve_link(idx, src.rel_path, l.raw_target)
+        let dst_path: Option<str> = if dst is .Some(id) {
+            if note_by_id(idx, id) is .Some(n) { .Some(n.rel_path.clone()) } else { .None }
+        } else {
+            .None
+        }
+        out.push(ResolvedLink {
+            src_id: src.id
+            src_path: src.rel_path.clone()
+            raw_target: l.raw_target.clone()
+            dst_id: dst
+            dst_path
+            anchor: l.heading.clone()
+            line_no: l.line_no
+            snippet: l.context.clone()
+        })
+    }
+    out
+}
+
+priv fn contains_mention(body: str, needle: str) -> bool {
+    if needle.is_empty() { return false }
+    std.text.lower(body).contains(std.text.lower(needle))
+}
+
+/// Unlinked mentions: title/alias appears without a wikilink to the note.
+pub fn unlinked_mentions(idx: VaultIndex, path_or_title: str) -> Vec<UnlinkedMention> {
+    let target = lookup_note(idx, path_or_title)
+    let .Some(dst) = target else { return [] }
+    let linked = list_backlinks(idx, dst.rel_path)
+    let out: Vec<UnlinkedMention> = []
+    for n in idx.notes {
+        if n.id == dst.id { continue }
+        let already = false
+        for b in linked {
+            if b.src_id == n.id { already = true }
+        }
+        if already { continue }
+        let hit = contains_mention(n.body, dst.title)
+        if !hit {
+            for a in dst.aliases {
+                if contains_mention(n.body, a) { hit = true }
+            }
+        }
+        if hit {
+            out.push(UnlinkedMention {
+                src_id: n.id
+                src_path: n.rel_path.clone()
+                line_no: 1
+                snippet: snippet_of(n.body, dst.title)
+            })
+        }
+    }
+    out
+}
+
+/// Find a note by relative path, title, alias, or stem.
+pub fn lookup_note(idx: VaultIndex, path_or_title: str) -> Option<IndexedNote> {
+    let raw = path_or_title.clone()
+    if idx.by_path.get_view_str(raw.clone()) is .Some(id) {
+        return note_by_id(idx, id.to_owned())
+    }
+    let with_md = raw.clone()
+    with_md.push(".md")
+    if idx.by_path.get_view_str(with_md) is .Some(id) {
+        return note_by_id(idx, id.to_owned())
+    }
+    let ids = ids_for_name(idx, std.text.lower(strip_md(raw)))
+    if ids.len() > 0 { note_by_id(idx, ids[0]) } else { .None }
+}
+
+/// The paths a read could mean: one for an exact path, else every note the name fits equally well.
+pub fn read_targets(idx: VaultIndex, path_or_title: str) -> Vec<str> {
+    let with_md = path_or_title.clone()
+    with_md.push(".md")
+    for p in [path_or_title.clone(), with_md] {
+        if idx.by_path.get_view_str(p) is .Some(_) { return [p.clone()] }
+    }
+    let out: Vec<str> = []
+    for id in ids_for_name(idx, std.text.lower(strip_md(path_or_title))) {
+        let path = path_by_id(idx, id)
+        if !out.contains(path) { out.push(path) }
+    }
+    out
+}
+
+/// Every note a write target could mean.
+///
+/// A key with a folder or a `.md` ending that is an exact vault path means that note only. Any
+/// other key is a name: it matches titles, file names, and aliases, and all of them count. This
+/// reads `idx.notes` and not the lookup maps, so no note can be missing from the answer.
+pub fn write_targets(idx: VaultIndex, path_or_title: str) -> Vec<IndexedNote> {
+    if path_or_title.contains("/") || path_or_title.ends_with(".md") {
+        let with_md = path_or_title.clone()
+        with_md.push(".md")
+        for n in idx.notes {
+            if n.rel_path == path_or_title || n.rel_path == with_md { return [n.clone()] }
+        }
+    }
+    let key = std.text.lower(strip_md(path_or_title))
+    let out: Vec<IndexedNote> = []
+    for n in idx.notes {
+        let hit = n.title_lower == key || std.text.lower(stem_of(n.rel_path)) == key
+        if !hit {
+            for a in n.aliases {
+                if std.text.lower(a) == key { hit = true }
+            }
+        }
+        if hit { out.push(n.clone()) }
+    }
+    out
+}
+
+/// Tag counts across the vault.
+pub fn list_tags(idx: VaultIndex) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    idx.by_tag.for_each { k, v =>
+        out.push((k.clone(), v.len()))
+    }
+    out
+}
+
+priv fn build_ungraph(idx: VaultIndex) -> graph.UnGraph<u64, ()> fails { graph.Error } {
+    let g = graph.UnGraph.with_capacity<u64, ()>(idx.notes.len(), idx.notes.len() * 2)
+    let id_of: Vec<u64> = []
+    for n in idx.notes {
+        g.add_node(n.id)?
+        id_of.push(n.id)
+    }
+    for n in idx.notes {
+        let from = node_index(idx, n.id)
+        for l in n.links {
+            if resolve_link(idx, n.rel_path, l.raw_target) is .Some(dst) {
+                let to = node_index(idx, dst)
+                if from is .Some(a) && to is .Some(b) && a != b {
+                    let aid = graph.NodeId.new(a)?
+                    let bid = graph.NodeId.new(b)?
+                    if !g.contains_edge(aid, bid) {
+                        g.add_edge(aid, bid, ())?
+                    }
+                }
+            }
+        }
+    }
+    g
+}
+
+priv fn node_index(idx: VaultIndex, id: u64) -> Option<u64> {
+    if idx.by_id_pos.get_view(id) is .Some(pos) {
+        return .Some(pos.to_owned())
+    }
+    .None
+}
+
+/// Neighborhood around a note, depth 1 or 2, via pkg/graph BFS.
+pub fn graph_neighbors(idx: VaultIndex, path_or_title: str, depth: u64) -> Vec<NeighborNode> fails { graph.Error } {
+    let target = lookup_note(idx, path_or_title)
+    let .Some(note) = target else { return [] }
+    let g = build_ungraph(idx)?
+    let start_i = node_index(idx, note.id) ?? 0
+    let start = graph.NodeId.new(start_i)?
+    let tree = g.bfs_tree(start)?
+    let cap = if depth == 0 { 1 } else { depth }
+    let out: Vec<NeighborNode> = []
+    for i in 0..idx.notes.len() {
+        let nid = graph.NodeId.new(i)?
+        if tree.distance(nid) is .Some(d) && d <= cap {
+            let n = idx.notes[i].clone()
+            out.push(NeighborNode { id: n.id, rel_path: n.rel_path, title: n.title, depth: d })
+        }
+    }
+    out
+}
+
+/// Seed a circular layout for the given note ids.
+pub fn layout_seed(ids: Vec<u64>) -> Vec<LayoutNode> {
+    let out: Vec<LayoutNode> = []
+    let n = ids.len()
+    for i in 0..n {
+        let angle = (i.to_f64() * 6.283185307179586) / (if n == 0 { 1.0 } else { n.to_f64() })
+        let x = (std.f64.cos(angle) * 100.0).to_f32()
+        let y = (std.f64.sin(angle) * 100.0).to_f32()
+        out.push(LayoutNode {
+            id: ids[i]
+            pos: math.Vec2.new(x, y)
+            vel: math.Vec2.ZERO
+        })
+    }
+    out
+}
+
+priv fn find_layout(nodes: Vec<LayoutNode>, id: u64) -> Option<u64> {
+    for i in 0..nodes.len() {
+        if nodes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// One force-directed layout step (global or local subgraph).
+pub fn layout_step(move nodes: Vec<LayoutNode>, edges: Vec<(u64, u64)>, area: f32) -> Vec<LayoutNode> {
+    let n = nodes.len()
+    if n == 0 { return nodes }
+    let k = std.f32.sqrt(area / n.to_f32())
+    let forces: Vec<math.Vec2> = Vec.filled<math.Vec2>(n, math.Vec2.ZERO)
+    for i in 0..n {
+        for j in 0..n {
+            if i == j { continue }
+            let delta = math.Vec2.sub(nodes[i].pos, nodes[j].pos)
+            let dist = delta.length()
+            let d = if dist < 0.01 { 0.01 } else { dist }
+            let mag = (k * k) / d
+            let dir = math.Vec2.scale(delta, mag / d)
+            forces[i] = math.Vec2.add(forces[i], dir)
+        }
+    }
+    for e in edges {
+        if find_layout(nodes, e.0) is .Some(i) && find_layout(nodes, e.1) is .Some(j) {
+            let delta = math.Vec2.sub(nodes[i].pos, nodes[j].pos)
+            let dist = delta.length()
+            let d = if dist < 0.01 { 0.01 } else { dist }
+            let mag = (d * d) / k
+            let dir = math.Vec2.scale(delta, mag / d)
+            forces[i] = math.Vec2.sub(forces[i], dir)
+            forces[j] = math.Vec2.add(forces[j], dir)
+        }
+    }
+    for i in 0..n {
+        let v = math.Vec2.add(nodes[i].vel, forces[i])
+        let limited = if v.length() > 10.0 {
+            math.Vec2.scale(math.Vec2.normalize_or_zero(v), 10.0)
+        } else {
+            v
+        }
+        nodes[i].vel = math.Vec2.scale(limited, 0.85)
+        nodes[i].pos = math.Vec2.add(nodes[i].pos, nodes[i].vel)
+    }
+    nodes
+}
+
+/// Collect undirected edges for layout.
+pub fn layout_edges(idx: VaultIndex, only: Option<Vec<u64>>) -> Vec<(u64, u64)> {
+    let edges: Vec<(u64, u64)> = []
+    for n in idx.notes {
+        if only is .Some(ids) {
+            if !ids.contains(n.id) { continue }
+        }
+        for l in n.links {
+            if resolve_link(idx, n.rel_path, l.raw_target) is .Some(dst) {
+                if only is .Some(ids) {
+                    if !ids.contains(dst) { continue }
+                }
+                edges.push((n.id, dst))
+            }
+        }
+    }
+    edges
+}

@@ -1,0 +1,548 @@
+namespace bloodglass.mcp
+
+/// Live MCP session bound to one indexed vault.
+pub struct Server {
+    pub idx: bloodglass.core.VaultIndex
+    pub read_only: bool
+    /// True while a file watcher reports changes. Without one, every call looks at every file.
+    pub watched: bool = false
+    /// True when files may have changed since the index last looked at them.
+    pub stale: bool = true
+}
+
+@derive(std.Json)
+pub struct SearchArgs {
+    pub query: str
+    pub tag: Option<str> = .None
+    pub limit: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct PathArgs {
+    pub path_or_title: str
+}
+
+@derive(std.Json)
+pub struct NeighborArgs {
+    pub path_or_title: str
+    pub depth: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct CreateArgs {
+    pub path: str
+    pub content: str
+    pub overwrite: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct AppendArgs {
+    pub path_or_title: str
+    pub section: Option<str> = .None
+    pub content: str
+}
+
+priv fn schema(raw: str) -> mcp.Schema fails { mcp.Error } {
+    mcp.Schema.parse(raw)?
+}
+
+/// Catalog of the seven Bloodglass vault tools.
+pub fn catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = [
+        mcp.Tool.new(
+            "search_notes",
+            "Search vault notes and return ranked hits.",
+            schema(r#"{"type":"object","properties":{"query":{"type":"string"},"tag":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}"#)?,
+        ),
+        mcp.Tool.new(
+            "read_note",
+            "Read a note by path or title, including frontmatter and outgoing links. If a name fits more than one note, the matching paths are returned instead.",
+            schema(r#"{"type":"object","properties":{"path_or_title":{"type":"string"}},"required":["path_or_title"]}"#)?,
+        ),
+        mcp.Tool.new(
+            "list_backlinks",
+            "List incoming linked mentions for a note.",
+            schema(r#"{"type":"object","properties":{"path_or_title":{"type":"string"}},"required":["path_or_title"]}"#)?,
+        ),
+        mcp.Tool.new(
+            "graph_neighbors",
+            "Return the local graph neighborhood around a note.",
+            schema(r#"{"type":"object","properties":{"path_or_title":{"type":"string"},"depth":{"type":"integer"}},"required":["path_or_title"]}"#)?,
+        ),
+        mcp.Tool.new(
+            "list_tags",
+            "List tag counts across the vault.",
+            schema(r#"{"type":"object","properties":{}}"#)?,
+        ),
+        mcp.Tool.new(
+            "create_note",
+            "Create a Markdown note inside the vault with an atomic write.",
+            schema(r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"overwrite":{"type":"boolean"}},"required":["path","content"]}"#)?,
+        ),
+        mcp.Tool.new(
+            "append_note",
+            "Append Markdown to a note, optionally under a heading that is already in it. If a name fits more than one note, nothing is written and the matching paths are returned.",
+            schema(r#"{"type":"object","properties":{"path_or_title":{"type":"string"},"section":{"type":"string"},"content":{"type":"string"}},"required":["path_or_title","content"]}"#)?,
+        ),
+    ]
+    mcp.Catalog.new(tools: tools)?
+}
+
+priv fn slash_norm(rel: str) -> str {
+    rel.replace("\\", "/")
+}
+
+priv fn looks_like_path(s: str) -> bool {
+    s.contains("/") || s.contains("\\") || s.ends_with(".md") || s.starts_with(".")
+}
+
+priv fn has_dotdot(rel: str) -> bool {
+    let parts = slash_norm(rel).split("/")
+    for p in parts {
+        if p == ".." { return true }
+    }
+    false
+}
+
+priv fn has_forbidden(rel: str) -> bool {
+    let parts = slash_norm(rel).split("/")
+    for p in parts {
+        if std.text.eq_ignore_ascii_case(p, ".git") || std.text.eq_ignore_ascii_case(p, ".obsidian") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn reject_unsafe_key(key: str) -> Option<str> {
+    if key.is_empty() { return .Some("empty path") }
+    if has_dotdot(key) { return .Some("path traversal rejected") }
+    if has_forbidden(key) { return .Some("forbidden vault path") }
+    if std.path.is_abs(slash_norm(key)) { return .Some("absolute path rejected") }
+    .None
+}
+
+priv fn err_text(msg: str) -> mcp.Tool.Result {
+    mcp.Tool.Result.error(msg.clone())
+}
+
+priv fn vault_err_msg(e: bloodglass.core.VaultError) -> str {
+    match e {
+        .Escape => "path traversal rejected",
+        .Forbidden => "forbidden vault path",
+        .Missing => "note not found",
+        .Exists => "note already exists",
+        .BadInput => "bad input",
+        .NoSection => "nothing was written: the note has no such heading",
+        .Io { msg } => "io error: $msg",
+    }
+}
+
+priv fn with_md(path: str) -> str {
+    if path.ends_with(".md") { path.clone() } else {
+        let p = path.clone()
+        p.push(".md")
+        p
+    }
+}
+
+priv fn encode_search(hits: Vec<bloodglass.core.SearchHit>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("hits")
+    w.begin_array()
+    for h in hits {
+        w.begin_object()
+        w.field_str("rel_path", h.rel_path)
+        w.field_str("title", h.title)
+        w.field_i64("score", h.score)
+        w.field_str("snippet", h.snippet)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_read(raw: str, parsed: bloodglass.core.ParsedNote, outs: Vec<bloodglass.core.ResolvedLink>) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("markdown", raw)
+    w.field_str("title", parsed.title)
+    w.field_raw("frontmatter", parsed.frontmatter_json)?
+    w.key("outgoing")
+    w.begin_array()
+    for l in outs {
+        w.begin_object()
+        w.field_str("raw_target", l.raw_target)
+        w.field_u64("line_no", l.line_no)
+        if l.dst_path is .Some(p) { w.field_str("dst_path", p) } else { w.field_null("dst_path") }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_backlinks(rows: Vec<bloodglass.core.ResolvedLink>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("backlinks")
+    w.begin_array()
+    for r in rows {
+        w.begin_object()
+        w.field_str("src_path", r.src_path)
+        w.field_u64("line_no", r.line_no)
+        w.field_str("snippet", r.snippet)
+        w.field_str("raw_target", r.raw_target)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_neighbors(idx: bloodglass.core.VaultIndex, nodes: Vec<bloodglass.core.NeighborNode>) -> str {
+    let ids: Vec<u64> = []
+    for n in nodes { ids.push(n.id) }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("nodes")
+    w.begin_array()
+    for n in nodes {
+        w.begin_object()
+        w.field_u64("id", n.id)
+        w.field_str("rel_path", n.rel_path)
+        w.field_str("title", n.title)
+        w.field_u64("depth", n.depth)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("edges")
+    w.begin_array()
+    for n in idx.notes {
+        if !ids.contains(n.id) { continue }
+        for l in n.links {
+            if bloodglass.core.resolve_link(idx, n.rel_path, l.raw_target) is .Some(dst) {
+                if ids.contains(dst) {
+                    w.begin_object()
+                    w.field_u64("src", n.id)
+                    w.field_u64("dst", dst)
+                    w.field_str("raw_target", l.raw_target)
+                    w.end_object()
+                }
+            }
+        }
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_tags(tags: Vec<(str, u64)>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tags")
+    w.begin_array()
+    for t in tags {
+        w.begin_object()
+        w.field_str("tag", t.0)
+        w.field_u64("count", t.1)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn ok_json(json: str) -> mcp.Tool.Result fails { mcp.Error } {
+    let obj = mcp.JsonObject.parse(json)?
+    mcp.Tool.Result {
+        content: [.Text { text: json.clone() }]
+        structured: .Some(obj)
+        status: .Ok
+    }
+}
+
+priv fn guard_note_key(idx: bloodglass.core.VaultIndex, key: str) -> Option<mcp.Tool.Result> needs { std.sys.Fs } {
+    if reject_unsafe_key(key) is .Some(msg) { return .Some(err_text(msg)) }
+    if looks_like_path(key) {
+        let rel = with_md(key)
+        let checked: Option<str> = try { .Some(bloodglass.core.resolve_safe_vault_path(idx.vault_root, rel)?) } catch {
+            bloodglass.core.VaultError.Escape => .None
+            bloodglass.core.VaultError.Forbidden => .None
+            bloodglass.core.VaultError.Missing => .None
+            bloodglass.core.VaultError.Exists => .None
+            bloodglass.core.VaultError.BadInput | bloodglass.core.VaultError.NoSection => .None
+            bloodglass.core.VaultError.Io { .. } => .None
+            std.sys.IoError { .. } => .None
+        }
+        if checked is .None {
+            return .Some(err_text("path traversal rejected"))
+        }
+        // The path of a skipped file means that file. Never answer with another note of that name.
+        for f in bloodglass.core.find_skipped(idx, key) {
+            if f.rel_path == rel { return .Some(err_text(bloodglass.core.skipped_text(f))) }
+        }
+    }
+    .None
+}
+
+priv fn missing_note(idx: bloodglass.core.VaultIndex, key: str) -> mcp.Tool.Result {
+    let skipped = bloodglass.core.find_skipped(idx, key)
+    if skipped.len() == 0 { return err_text("note not found") }
+    err_text(bloodglass.core.skipped_text(skipped[0]))
+}
+
+priv fn ambiguous_msg(name: str, mut paths: Vec<str>) -> str {
+    paths.sort()
+    let shown = if paths.len() > 10 { paths.slice(0, 10) } else { paths.clone() }
+    let list = std.text.join(shown, ", ")
+    let total = paths.len()
+    if total > 10 { list.push(", ...") }
+    "\"$name\" fits $total notes. Call again with one of these paths: $list"
+}
+
+/// The path of the one note that `key` means, or the error to answer with.
+priv fn pick_note(idx: bloodglass.core.VaultIndex, key: str) -> Result<str, mcp.Tool.Result> needs { std.sys.Fs } {
+    if guard_note_key(idx, key) is .Some(bad) { return .Err(bad) }
+    let paths = bloodglass.core.read_targets(idx, key)
+    if paths.len() == 0 { return .Err(missing_note(idx, key)) }
+    if paths.len() > 1 { return .Err(err_text(ambiguous_msg(key, mut paths))) }
+    .Ok(paths[0].clone())
+}
+
+/// Dispatch one MCP tool call against the vault, after picking up changes made outside Bloodglass.
+pub fn call_tool(mut server: Server, name: str, arguments_raw: str) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Random, sql.Db } {
+    try {
+        let writes = name == "create_note" || name == "append_note"
+        if !server.watched || server.stale || writes {
+            let _ = bloodglass.core.refresh_index(mut server.idx)?
+            server.stale = false
+        }
+        match name {
+            "search_notes" => {
+                let args = std.json.decode<SearchArgs>(arguments_raw)?
+                if args.query.is_empty() { return err_text("query is required") }
+                let limit = args.limit ?? 20
+                let hits = bloodglass.core.search_notes(server.idx, args.query, args.tag, limit)
+                ok_json(encode_search(hits))?
+            }
+            "read_note" => {
+                let args = std.json.decode<PathArgs>(arguments_raw)?
+                let path = match pick_note(server.idx, args.path_or_title) { .Ok(p) => p, .Err(bad) => return bad }
+                let abs = bloodglass.core.resolve_safe_vault_path(server.idx.vault_root, path)?
+                let raw = std.sys.Fs.read_text(abs)?
+                let parsed = bloodglass.core.parse_note(raw)
+                let outs = bloodglass.core.outgoing_links(server.idx, path)
+                ok_json(encode_read(raw, parsed, outs))?
+            }
+            "list_backlinks" => {
+                let args = std.json.decode<PathArgs>(arguments_raw)?
+                let path = match pick_note(server.idx, args.path_or_title) { .Ok(p) => p, .Err(bad) => return bad }
+                let rows = bloodglass.core.list_backlinks(server.idx, path)
+                ok_json(encode_backlinks(rows))?
+            }
+            "graph_neighbors" => {
+                let args = std.json.decode<NeighborArgs>(arguments_raw)?
+                let path = match pick_note(server.idx, args.path_or_title) { .Ok(p) => p, .Err(bad) => return bad }
+                let depth = args.depth ?? 1
+                if depth < 1 || depth > 2 { return err_text("depth must be 1 or 2") }
+                let nodes = bloodglass.core.graph_neighbors(server.idx, path, depth)?
+                ok_json(encode_neighbors(server.idx, nodes))?
+            }
+            "list_tags" => {
+                let tags = bloodglass.core.list_tags(server.idx)
+                ok_json(encode_tags(tags))?
+            }
+            "create_note" => {
+                if server.read_only { return err_text("read-only: create_note is disabled") }
+                let args = std.json.decode<CreateArgs>(arguments_raw)?
+                if reject_unsafe_key(args.path) is .Some(msg) { return err_text(msg) }
+                let rel = with_md(args.path)
+                if reject_unsafe_key(rel) is .Some(msg) { return err_text(msg) }
+                let overwrite = args.overwrite ?? false
+                let _ = bloodglass.core.create_note(server.idx.vault_root, rel, args.content, overwrite)?
+                let stored = rel.clone()
+                server.idx = bloodglass.core.reindex_file(server.idx.clone(), stored)?
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("rel_path", stored)
+                w.field_bool("created", true)
+                w.end_object()
+                ok_json(w.finish())?
+            }
+            "append_note" => {
+                if server.read_only { return err_text("read-only: append_note is disabled") }
+                let args = std.json.decode<AppendArgs>(arguments_raw)?
+                if guard_note_key(server.idx, args.path_or_title) is .Some(bad) { return bad }
+                let targets = bloodglass.core.write_targets(server.idx, args.path_or_title)
+                if targets.len() == 0 { return missing_note(server.idx, args.path_or_title) }
+                let stored = targets[0].rel_path.clone()
+                let paths: Vec<str> = []
+                for t in targets { paths.push(t.rel_path.clone()) }
+                // A skipped file can be the note that the name means, so it counts too.
+                let is_path = args.path_or_title.contains("/") || args.path_or_title.ends_with(".md")
+                if !is_path || stored != with_md(args.path_or_title) {
+                    for s in bloodglass.core.find_skipped(server.idx, args.path_or_title) { paths.push(s.rel_path.clone()) }
+                }
+                if paths.len() > 1 { return err_text("nothing was written: ${ambiguous_msg(args.path_or_title, mut paths)}") }
+                let _ = bloodglass.core.append_note_indexed(server.idx, stored, args.section, args.content)?
+                server.idx = bloodglass.core.reindex_file(server.idx.clone(), stored)?
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("rel_path", stored)
+                w.field_bool("appended", true)
+                w.end_object()
+                ok_json(w.finish())?
+            }
+            _ => err_text("unknown tool"),
+        }
+    } catch {
+        std.json.Bad { .. } => err_text("invalid tool arguments")
+        bloodglass.core.VaultError.Escape => err_text(vault_err_msg(.Escape))
+        bloodglass.core.VaultError.Forbidden => err_text(vault_err_msg(.Forbidden))
+        bloodglass.core.VaultError.Missing => err_text(vault_err_msg(.Missing))
+        bloodglass.core.VaultError.Exists => err_text(vault_err_msg(.Exists))
+        bloodglass.core.VaultError.BadInput => err_text(vault_err_msg(.BadInput))
+        bloodglass.core.VaultError.NoSection => err_text(vault_err_msg(.NoSection))
+        bloodglass.core.VaultError.Io { msg } => err_text("io error: $msg")
+        std.sys.IoError { .. } => err_text("io error")
+        std.Malformed { .. } => err_text("malformed note")
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.Usage | sql.Error.Internal => err_text("index error")
+        sql.Error.Syntax { .. } | sql.Error.MigrationMismatch { .. } => err_text("index error")
+        graph.Error.InvalidNode { .. } | graph.Error.InvalidEdge { .. } | graph.Error.CapacityExceeded | graph.Error.Cycle { .. } | graph.Error.NegativeWeight { .. } | graph.Error.NonFiniteWeight { .. } | graph.Error.NegativeCycle { .. } | graph.Error.DistanceOverflow => err_text("graph error")
+        mcp.Error { message, .. } => err_text(message)
+    }
+}
+
+/// Handle one decoded MCP event.
+pub fn handle_event(mut server: Server, mut session: mcp.Session, move event: mcp.Event) -> () needs { std.sys.Fs, std.sys.Random, sql.Db } {
+    match move event {
+        .CallTool { call } => {
+            let result = call_tool(mut server, call.name, call.arguments_raw)
+            let _ = session.reply_tool(call.id, move result)
+        }
+        .Initialized { .. } => ()
+        .ListResources { request } => {
+            let _ = session.reply_resources(request.id, mcp.Page<mcp.Resource> { items: [] })
+        }
+        .ReadResource { request } => {
+            let _ = session.reply_error(request.id, mcp.resource_not_found(request.uri))
+        }
+        .ListPrompts { request } => {
+            let _ = session.reply_prompts(request.id, mcp.Page<mcp.Prompt> { items: [] })
+        }
+        .GetPrompt { request } => {
+            let _ = session.reply_error(request.id, jsonrpc.RpcError.method_not_found())
+        }
+        .Cancelled { .. } => ()
+        .LogLevelChanged { .. } => ()
+    }
+}
+
+/// Name newly skipped files on stderr. Stdout carries the protocol and nothing else.
+priv fn tell_skipped(idx: bloodglass.core.VaultIndex, told: Vec<str>) -> Vec<str> needs { std.sys.Stdio } {
+    let now: Vec<str> = []
+    let fresh: u64 = 0
+    for s in idx.skipped {
+        let line = bloodglass.core.skipped_text(s)
+        if !told.contains(line) {
+            fresh += 1
+            if fresh <= 20 { std.sys.Stdio.eprintln("bloodglass mcp: $line") }
+        }
+        now.push(line)
+    }
+    if fresh > 20 {
+        let more = fresh - 20
+        std.sys.Stdio.eprintln("bloodglass mcp: skipped $more more files")
+    }
+    now
+}
+
+/// Even with a watcher, look at every file this often. Some network drives report no changes.
+const FULL_SCAN_NS: u64 = 60_000_000_000
+
+/// Start watching a vault. Attach before indexing, so an edit made in between is not missed.
+pub fn open_watch(vault: str) -> watch.Watch needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cfg = watch.Config.new()
+    cfg.ignore = [".git", ".obsidian"]
+    cfg.coalesce_ms = 0
+    let w = watch.Watch.open(move cfg)?
+    let _ = w.attach(vault)
+    w
+}
+
+/// True when the vault may have changed since the last call: the watcher saw something, lost
+/// something, or is not working. Waits up to `wait_ms` for news.
+pub fn vault_changed(mut w: watch.Watch, wait_ms: u64) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let events: Vec<watch.Event> = []
+    let lost: Vec<watch.Overflow> = []
+    let seen = try { w.next_batch(mut events, wait_ms)? } catch { std.sys.IoError { .. } => return true }
+    let missed = w.take_overflow(mut lost)
+    seen > 0 || missed > 0 || w.count() == 0 || w.watch_errors() > 0
+}
+
+/// Run the MCP stdio loop until EOF. `changed` says if files may have changed since it was last asked.
+pub fn serve_stdio(move idx: bloodglass.core.VaultIndex, read_only: bool, changed: () -> bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.os.Libc, sql.Db } {
+    try {
+        let cat = catalog()?
+        let session = mcp.Session.new(mcp.Session.Config.new("bloodglass", "0.1.0"), move cat)?
+        let runner = mcp.stdio.Runner.new()
+        let server = Server { idx: move idx, read_only, watched: true }
+        let scanned_at = std.perf.now_ns()
+        let told = tell_skipped(server.idx, [])
+        while runner.next(mut session)? is .Some(event) {
+            if changed() || std.perf.now_ns() - scanned_at > FULL_SCAN_NS {
+                server.stale = true
+                scanned_at = std.perf.now_ns()
+            }
+            handle_event(mut server, mut session, move event)
+            let _ = runner.flush(mut session)?
+            told = tell_skipped(server.idx, told)
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("bloodglass mcp: $message")
+            1
+        }
+        mcp.stdio.Error { message, .. } => {
+            std.sys.Stdio.eprintln("bloodglass mcp: $message")
+            1
+        }
+    }
+}
+
+priv fn index_and_serve(root: str, cache: str, read_only: bool, changed: () -> bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { std.sys.IoError, sql.Error } {
+    provide { sql.sqlite.Open(cache.clone(), sql.sqlite.OpenOptions {}) } {
+        let idx = bloodglass.core.index_vault(root, cache)?
+        serve_stdio(move idx, read_only, changed)
+    }
+}
+
+/// Open a vault cache and serve MCP on stdio.
+pub fn serve_vault(vault_root: str, cache_path: Option<str>, read_only: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    try {
+        let root = bloodglass.core.vault_dir(vault_root)?
+        let path = if cache_path is .Some(p) { p } else { bloodglass.core.default_cache_path(root)? }
+        match move (try open_watch(root)) {
+            .Ok(w) => {
+                defer watch.Watch.close(move w)
+                index_and_serve(root, path, read_only, { => vault_changed(mut w, 0) })?
+            }
+            // For example, no inotify slot is free on Linux. Look at every file on each call instead.
+            .Err(_) => index_and_serve(root, path, read_only, { => true })?
+        }
+    } catch {
+        bloodglass.core.VaultError.Escape => { std.sys.Stdio.eprintln("bloodglass mcp: path escape"); 1 }
+        bloodglass.core.VaultError.Forbidden => { std.sys.Stdio.eprintln("bloodglass mcp: forbidden"); 1 }
+        bloodglass.core.VaultError.Missing => { std.sys.Stdio.eprintln("bloodglass mcp: vault folder not found"); 1 }
+        bloodglass.core.VaultError.Exists => { std.sys.Stdio.eprintln("bloodglass mcp: exists"); 1 }
+        bloodglass.core.VaultError.BadInput | bloodglass.core.VaultError.NoSection => { std.sys.Stdio.eprintln("bloodglass mcp: bad input"); 1 }
+        bloodglass.core.VaultError.Io { msg } => { std.sys.Stdio.eprintln("bloodglass mcp: $msg"); 1 }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bloodglass mcp: io error"); 1 }
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.Usage | sql.Error.Internal => { std.sys.Stdio.eprintln("bloodglass mcp: index error"); 1 }
+        sql.Error.Syntax { .. } | sql.Error.MigrationMismatch { .. } => { std.sys.Stdio.eprintln("bloodglass mcp: index error"); 1 }
+    }
+}

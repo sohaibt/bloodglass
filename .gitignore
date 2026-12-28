@@ -1,0 +1,27 @@
+# Blood build artifacts & local stores
+.blood/
+build/
+dist/
+target/
+*.o
+*.a
+*.dylib
+*.so
+bloodglass
+bloodglass-dev
+
+# Benchmark temp vaults & outputs
+build/bench.json
+bench/tmp/
+bench/out/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.bloodglass.tmp
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo

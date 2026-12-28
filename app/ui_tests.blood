@@ -1,0 +1,167 @@
+namespace bloodglass
+
+priv fn write_note(root: str, rel: str, body: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, rel)
+    let parent = try { std.path.parent(path)? } catch { NotFound => root.clone() }
+    if !std.sys.Fs.exists(parent)? { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.write_text(path, body)?
+}
+
+priv fn sample_vault(tmp_vault: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(tmp_vault)?
+    write_note(tmp_vault, "Alpha.md", "---\ntitle: Alpha\ncustom: keep-me\n---\n# Alpha\nSee [[Beta]] and more.\n")?
+    write_note(tmp_vault, "Beta.md", "---\ntitle: Beta\n---\n# Beta\nBack to [[Alpha]].\n")?
+    std.sys.Fs.make_dir_all(std.path.join(tmp_vault, ".obsidian"))?
+    std.sys.write_text(std.path.join(tmp_vault, ".obsidian/app.json"), "{}")?
+}
+
+test "3-pane draw, graph, quick switch, daily note, theme, backlinks" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-ui")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("index.sqlite")?
+        sample_vault(vault)?
+        provide { sql.sqlite.Open(cache.clone(), sql.sqlite.OpenOptions {}) } {
+            let app = open_vault(vault, .Some(cache.clone()), true, "daily")?
+            assert app.idx.notes.len() == 2
+            assert app.left_open && app.right_open
+            let scene = ui.Scene.open<Msg>(128, 960.0, 640.0)
+            let shell = ui.FakeShell {}
+            let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw)
+            assert scene.node_count() > 0
+            let app2 = update(move app, Msg.ToggleGraph)
+            assert app2.graph_on
+            let _ = scene.step_with(app2, mut shell, ui.OutlineText {}, draw)
+            let app3 = update(move app2, Msg.QuickOpen)
+            assert app3.overlay is .Quick
+            let app4 = update(move app3, Msg.QueryEdit { text: "alp" })
+            assert app4.hits.len() >= 1
+            let app5 = update(move app4, Msg.DailyNote)
+            let day = daily_rel("daily")
+            assert std.sys.Fs.exists(std.path.join(vault, day))?
+            let app6 = update(move app5, Msg.ToggleTheme)
+            assert !app6.dark
+            let app6b = update(move app6, Msg.OpenNote { path: "Alpha.md" })
+            let app8 = update(move app6b, Msg.OpenWiki { target: "Beta" })
+            assert app8.current == "Beta.md"
+            assert std.sys.Fs.exists(std.path.join(vault, ".obsidian/app.json"))?
+            let backs = bloodglass.core.list_backlinks(app8.idx, "Beta.md")
+            assert backs.len() >= 1
+            if bloodglass.core.lookup_note(app8.idx, "Alpha.md") is .Some(n) {
+                assert n.headings.len() >= 1
+            }
+            let _ = app8
+        }
+    }
+}
+
+test "headless render writes a valid PNG for split and graph" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-png")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("index.sqlite")?
+        sample_vault(vault)?
+        let app = open_vault(vault, .Some(cache), true, "daily")?
+        // A machine without a GPU cannot draw. It must say so and not write a made-up picture.
+        let .Some(split) = render_png(app.clone(), "split")? else {
+            std.sys.Stdio.eprintln("skipped: no offscreen window on this machine")
+            return
+        }
+        assert png_ok(split)
+        let graph = render_png(app.clone(), "graph")?
+        assert graph is .Some(_)
+        let out = tmp.join("split.png")?
+        write_headless(app, out, "split")?
+        let bytes = std.sys.Fs.read(out)?
+        assert png_ok(bytes)
+    }
+}
+
+test "external markdown edit updates index and backlinks within 250 ms" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-watch")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("index.sqlite")?
+        sample_vault(vault)?
+        provide { sql.sqlite.Open(cache.clone(), sql.sqlite.OpenOptions {}) } {
+            // A trailing slash must not stop live updates.
+            let app = open_vault("$vault/", .Some(cache), true, "daily")?
+            let w = bloodglass.mcp.open_watch(app.vault)?
+            defer watch.Watch.close(move w)
+            let t0 = std.perf.now_ns()
+            write_note(vault, "Alpha.md", "---\ntitle: Alpha\ncustom: keep-me\n---\n# Alpha\nWatch edit [[Beta]] unique-watch-token\n")?
+            let updated = false
+            loop (i: u64 = 0) {
+                if i > 20 { break }
+                app = poll_watch(move app, mut w, 20)
+                let hits = bloodglass.core.search_notes(app.idx, "unique-watch-token", .None, 4)
+                if hits.len() >= 1 {
+                    updated = true
+                    break
+                }
+                continue(i + 1)
+            }
+            let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
+            assert updated
+            assert elapsed_ms < 250
+            let backs = bloodglass.core.list_backlinks(app.idx, "Beta.md")
+            assert backs.len() >= 1
+        }
+    }
+}
+
+test "a vault with an unreadable note opens" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-bad")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("index.sqlite")?
+        sample_vault(vault)?
+        let bad: Vec<u8> = [99, 97, 102, 233, 10]
+        std.sys.Fs.write(std.path.join(vault, "Bad.md"), bad)?
+        provide { sql.sqlite.Open(cache.clone(), sql.sqlite.OpenOptions {}) } {
+            let app = open_vault(vault, .Some(cache), true, "daily")?
+            assert app.idx.notes.len() > 0
+            assert app.status.contains("Bad.md")
+        }
+    }
+}
+
+priv fn tool_text(r: mcp.Tool.Result) -> str {
+    if r.content.len() > 0 && r.content[0] is .Text { text } { text.clone() } else { "" }
+}
+
+test "a watched server skips the scan until something changes, and sees every outside edit" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-mcp-watch")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.make_dir_all(tmp.join("vault")?)?
+        let vault = bloodglass.core.vault_dir(tmp.join("vault")?)?
+        let cache = tmp.join("index.sqlite")?
+        sample_vault(vault)?
+        let w = bloodglass.mcp.open_watch(vault)?
+        defer watch.Watch.close(move w)
+        provide { sql.sqlite.Open(cache.clone(), sql.sqlite.OpenOptions {}) } {
+            let server = bloodglass.mcp.Server { idx: bloodglass.core.index_vault(vault, cache)?, read_only: false, watched: true, stale: false }
+            // Let the events from the setup above pass.
+            while bloodglass.mcp.vault_changed(mut w, 200) { }
+            write_note(vault, "Alpha.md", "edited outside\n")?
+            write_note(vault, "new/deep/Gamma.md", "gamma outside\n")?
+            // Not stale yet, so this call must not scan.
+            assert !tool_text(bloodglass.mcp.call_tool(mut server, "search_notes", r#"{"query":"edited outside"}"#)).contains("Alpha.md")
+            let seen = for _i in 0..20 {
+                if bloodglass.mcp.vault_changed(mut w, 100) { server.stale = true }
+                let a = tool_text(bloodglass.mcp.call_tool(mut server, "search_notes", r#"{"query":"edited outside"}"#)).contains("Alpha.md")
+                let g = tool_text(bloodglass.mcp.call_tool(mut server, "search_notes", r#"{"query":"gamma outside"}"#)).contains("Gamma.md")
+                if a && g { break true }
+            } else { false }
+            assert seen
+            // A write never trusts the watcher.
+            write_note(vault, "x/Beta.md", "second Beta\n")?
+            assert bloodglass.mcp.call_tool(mut server, "append_note", r#"{"path_or_title":"Beta","content":"x"}"#).is_error()
+        }
+    }
+}

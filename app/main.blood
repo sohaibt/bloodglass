@@ -1,0 +1,349 @@
+namespace bloodglass
+
+const VERSION: str = "0.1.0"
+
+priv fn help_text() -> str {
+    "bloodglass 0.1.0
+Usage:
+  bloodglass [vault-path]
+  bloodglass --headless-render <out.png> [vault-path] [--view split|graph|source]
+  bloodglass index <vault-path> [--stats] [--cache <path>]
+  bloodglass search <vault-path> \"<query>\" [--tag <tag>] [--limit N] [--fuzzy]
+  bloodglass mcp <vault-path> [--read-only] [--cache <path>]
+  bloodglass bench [--notes N] [--links-per-note K] [--seed S] [--json] [--markdown] [--binary PATH] [--json-out PATH]
+  bloodglass --help
+  bloodglass --version
+"
+}
+
+priv fn write_out(s: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+priv fn flag_value(args: Vec<str>, name: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == name {
+            if i + 1 < args.len() { return .Some(args[i + 1].clone()) }
+        }
+        let prefix = name.clone()
+        prefix.push("=")
+        if args[i].starts_with(prefix) {
+            return .Some(args[i][prefix.len()..args[i].len()].clone())
+        }
+    }
+    .None
+}
+
+priv fn has_flag(args: Vec<str>, name: str) -> bool {
+    for a in args {
+        if a == name { return true }
+    }
+    false
+}
+
+priv fn parse_u64_flag(args: Vec<str>, name: str, fallback: u64) -> u64 {
+    if flag_value(args, name) is .Some(v) {
+        try { std.num.parse_u64(v)? } catch {
+            std.Malformed { .. } => fallback
+            std.Overflow { .. } => fallback
+        }
+    } else {
+        fallback
+    }
+}
+
+priv fn positional_after(args: Vec<str>, start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let skip_next = false
+    for i in start..args.len() {
+        if skip_next {
+            skip_next = false
+            continue
+        }
+        let a = args[i].clone()
+        if a.starts_with("--") {
+            if a == "--stats" || a == "--fuzzy" || a == "--read-only" || a == "--json" || a == "--markdown" || a == "--help" || a == "--version" {
+                continue
+            }
+            if !a.contains("=") { skip_next = true }
+            continue
+        }
+        out.push(a)
+    }
+    out
+}
+
+priv fn tell_skipped(cmd: str, idx: bloodglass.core.VaultIndex) -> () needs { std.sys.Stdio } {
+    let n = idx.skipped.len()
+    for i in 0..n {
+        if i == 20 {
+            let more = n - 20
+            std.sys.Stdio.eprintln("$cmd: skipped $more more files")
+            break
+        }
+        let line = bloodglass.core.skipped_text(idx.skipped[i])
+        std.sys.Stdio.eprintln("$cmd: $line")
+    }
+}
+
+priv fn cmd_index(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let pos = positional_after(args, 1)
+    if pos.len() < 1 {
+        std.sys.Stdio.eprintln("bloodglass index: missing vault path")
+        return 1
+    }
+    try {
+        let cache = flag_value(args, "--cache")
+        let idx = bloodglass.core.open_and_index(pos[0], cache)?
+        tell_skipped("bloodglass index", idx)
+        if has_flag(args, "--stats") {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_u64("notes", idx.notes.len())
+            w.field_u64("skipped", idx.skipped.len())
+            let links: u64 = 0
+            for n in idx.notes { links += n.links.len() }
+            w.field_u64("links", links)
+            w.field_u64("tags", bloodglass.core.list_tags(idx).len())
+            w.end_object()
+            write_out(w.finish())?
+            write_out("\n")?
+        } else {
+            write_out("indexed ")?
+            let n = ""
+            std.text.push_u64(mut n, idx.notes.len())
+            write_out(n)?
+            write_out(" notes\n")?
+        }
+        0
+    } catch {
+        bloodglass.core.VaultError.Missing => { std.sys.Stdio.eprintln("bloodglass index: vault folder not found"); 1 }
+        bloodglass.core.VaultError.Escape | bloodglass.core.VaultError.Forbidden | bloodglass.core.VaultError.Exists | bloodglass.core.VaultError.BadInput | bloodglass.core.VaultError.NoSection => { std.sys.Stdio.eprintln("bloodglass index: vault error"); 1 }
+        bloodglass.core.VaultError.Io { .. } => { std.sys.Stdio.eprintln("bloodglass index: vault error"); 1 }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bloodglass index: io error"); 1 }
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.Usage | sql.Error.Internal => { std.sys.Stdio.eprintln("bloodglass index: index error"); 1 }
+        sql.Error.Syntax { .. } | sql.Error.MigrationMismatch { .. } => { std.sys.Stdio.eprintln("bloodglass index: index error"); 1 }
+    }
+}
+
+priv fn cmd_search(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let pos = positional_after(args, 1)
+    if pos.len() < 2 {
+        std.sys.Stdio.eprintln("bloodglass search: need vault path and query")
+        return 1
+    }
+    try {
+        let idx = bloodglass.core.open_and_index(pos[0], .None)?
+        tell_skipped("bloodglass search", idx)
+        let limit = parse_u64_flag(args, "--limit", 20)
+        if has_flag(args, "--fuzzy") {
+            let hits = bloodglass.core.quick_switch(idx, pos[1], limit)
+            for h in hits {
+                write_out(h.rel_path)?
+                write_out("\t")?
+                write_out(h.title)?
+                write_out("\n")?
+            }
+        } else {
+            let tag = flag_value(args, "--tag")
+            let hits = bloodglass.core.search_notes(idx, pos[1], tag, limit)
+            for h in hits {
+                write_out(h.rel_path)?
+                write_out("\t")?
+                write_out(h.title)?
+                write_out("\t")?
+                write_out(h.snippet)?
+                write_out("\n")?
+            }
+        }
+        0
+    } catch {
+        bloodglass.core.VaultError.Missing => { std.sys.Stdio.eprintln("bloodglass search: vault folder not found"); 1 }
+        bloodglass.core.VaultError.Escape | bloodglass.core.VaultError.Forbidden | bloodglass.core.VaultError.Exists | bloodglass.core.VaultError.BadInput | bloodglass.core.VaultError.NoSection => { std.sys.Stdio.eprintln("bloodglass search: vault error"); 1 }
+        bloodglass.core.VaultError.Io { .. } => { std.sys.Stdio.eprintln("bloodglass search: vault error"); 1 }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bloodglass search: io error"); 1 }
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.Usage | sql.Error.Internal => { std.sys.Stdio.eprintln("bloodglass search: index error"); 1 }
+        sql.Error.Syntax { .. } | sql.Error.MigrationMismatch { .. } => { std.sys.Stdio.eprintln("bloodglass search: index error"); 1 }
+    }
+}
+
+priv fn cmd_mcp(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let pos = positional_after(args, 1)
+    if pos.len() < 1 {
+        std.sys.Stdio.eprintln("bloodglass mcp: missing vault path")
+        return 1
+    }
+    bloodglass.mcp.serve_vault(pos[0], flag_value(args, "--cache"), has_flag(args, "--read-only"))
+}
+
+priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    try {
+        let notes = parse_u64_flag(args, "--notes", 10000)
+        let links = parse_u64_flag(args, "--links-per-note", 5)
+        let seed = parse_u64_flag(args, "--seed", 1)
+        let binary = flag_value(args, "--binary")
+        let work = std.path.join(std.sys.cache_dir() ?? "/tmp", "bloodglass-bench-run")
+        let report = bloodglass.bench.run(notes, links, seed, binary, work)?
+        let json = bloodglass.bench.report_json(report)
+        let md = bloodglass.bench.report_markdown(report)
+        if flag_value(args, "--json-out") is .Some(path) {
+            std.sys.write_text(path, json)?
+        }
+        if has_flag(args, "--json") && !has_flag(args, "--markdown") {
+            write_out(json)?
+            write_out("\n")?
+        } else {
+            write_out(md)?
+            if !has_flag(args, "--markdown") {
+                write_out(json)?
+                write_out("\n")?
+            }
+        }
+        0
+    } catch {
+        bloodglass.core.VaultError.Escape | bloodglass.core.VaultError.Forbidden | bloodglass.core.VaultError.Missing | bloodglass.core.VaultError.Exists | bloodglass.core.VaultError.BadInput | bloodglass.core.VaultError.NoSection => { std.sys.Stdio.eprintln("bloodglass bench: vault error"); 1 }
+        bloodglass.core.VaultError.Io { .. } => { std.sys.Stdio.eprintln("bloodglass bench: vault error"); 1 }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bloodglass bench: io error"); 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("bloodglass bench: malformed"); 1 }
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.Usage | sql.Error.Internal => { std.sys.Stdio.eprintln("bloodglass bench: index error"); 1 }
+        sql.Error.Syntax { .. } | sql.Error.MigrationMismatch { .. } => { std.sys.Stdio.eprintln("bloodglass bench: index error"); 1 }
+    }
+}
+
+priv fn pick_vault(args: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env, ui.desktop.Host } {
+    if args.len() > 0 && !args[0].starts_with("--") && args[0] != "index" && args[0] != "search" && args[0] != "mcp" && args[0] != "bench" {
+        return .Some(args[0].clone())
+    }
+    let cfg = load_config()
+    if !cfg.0.is_empty() && (try { std.sys.Fs.exists(cfg.0)? } catch { std.sys.IoError { .. } => false }) {
+        return .Some(cfg.0)
+    }
+    let opts = ui.desktop.OpenFileOptions {
+        title: .Some("Open vault")
+        can_choose_files: false
+        can_choose_directories: true
+    }
+    let picked = ui.desktop.open_files(opts) catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => .None }
+    if picked is .Some(paths) && paths.len() > 0 { return .Some(paths[0].clone()) }
+    .None
+}
+
+priv fn cmd_headless(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, ui.WindowHost } {
+    let out = flag_value(args, "--headless-render")
+    if out is .None {
+        std.sys.Stdio.eprintln("bloodglass: --headless-render needs an output path")
+        return 1
+    }
+    let .Some(path) = out else { return 1 }
+    let view = flag_value(args, "--view") ?? "split"
+    let vault = {
+        let pos = positional_after(args, 0)
+        if pos.len() > 0 { pos[0].clone() } else { "" }
+    }
+    try {
+        let cfg = load_config()
+        let app = if vault.is_empty() {
+            empty_app()
+        } else {
+            open_vault(vault, .None, cfg.1, cfg.2)?
+        }
+        tell_skipped("bloodglass", app.idx)
+        write_headless(move app, path, view)?
+        0
+    } catch {
+        bloodglass.core.VaultError.Missing => { std.sys.Stdio.eprintln("bloodglass: vault folder not found"); 1 }
+        bloodglass.core.VaultError.Escape | bloodglass.core.VaultError.Forbidden | bloodglass.core.VaultError.Exists | bloodglass.core.VaultError.BadInput | bloodglass.core.VaultError.NoSection => { std.sys.Stdio.eprintln("bloodglass: vault error"); 1 }
+        bloodglass.core.VaultError.Io { .. } => { std.sys.Stdio.eprintln("bloodglass: vault error"); 1 }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bloodglass: io error"); 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("bloodglass: malformed"); 1 }
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.Usage | sql.Error.Internal => { std.sys.Stdio.eprintln("bloodglass: index error"); 1 }
+        sql.Error.Syntax { .. } | sql.Error.MigrationMismatch { .. } => { std.sys.Stdio.eprintln("bloodglass: index error"); 1 }
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => { std.sys.Stdio.eprintln("bloodglass: png error"); 1 }
+    }
+}
+
+priv fn cmd_gui(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, ui.WindowHost, ui.desktop.Host, std.os.Libc } {
+    let vault = pick_vault(args)
+    if vault is .None {
+        std.sys.Stdio.eprintln("bloodglass: no vault selected")
+        return 1
+    }
+    let .Some(root) = vault else { return 1 }
+    let cfg = load_config()
+    try {
+        let app = open_vault(root, .None, cfg.1, cfg.2)?
+        tell_skipped("bloodglass", app.idx)
+        save_config(app.vault, app.dark, app.daily_folder)
+        let cache = app.cache.clone()
+        let w = bloodglass.mcp.open_watch(app.vault)?
+        defer watch.Watch.close(move w)
+        provide { sql.sqlite.Open(cache, sql.sqlite.OpenOptions {}) } {
+            let runner = ui.app.Runner.open<u8, Msg>()
+            defer runner.close()
+            loop {
+                let keep = runner.next(mut app, { _app, mut sh =>
+                    sh.window(0u8, "Bloodglass", 1100.0, 720.0)
+                    sh.every("watch", std.time.millis(80), Msg.WatchTick)
+                }, { _id, app, mut v => draw(app, mut v) }, { mut app, move msg, mut _cmds =>
+                    if msg is .WatchTick {
+                        app = poll_watch(move app, mut w, 0)
+                    } else {
+                        let was_dark = app.dark
+                        app = update(move app, move msg)
+                        if app.dark != was_dark { save_config(app.vault, app.dark, app.daily_folder) }
+                    }
+                })
+                if !keep { break }
+            }
+        }
+        0
+    } catch {
+        bloodglass.core.VaultError.Missing => { std.sys.Stdio.eprintln("bloodglass: vault folder not found"); 1 }
+        bloodglass.core.VaultError.Escape | bloodglass.core.VaultError.Forbidden | bloodglass.core.VaultError.Exists | bloodglass.core.VaultError.BadInput | bloodglass.core.VaultError.NoSection => { std.sys.Stdio.eprintln("bloodglass: vault error"); 1 }
+        bloodglass.core.VaultError.Io { .. } => { std.sys.Stdio.eprintln("bloodglass: vault error"); 1 }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bloodglass: io error"); 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("bloodglass: malformed"); 1 }
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.Usage | sql.Error.Internal => { std.sys.Stdio.eprintln("bloodglass: index error"); 1 }
+        sql.Error.Syntax { .. } | sql.Error.MigrationMismatch { .. } => { std.sys.Stdio.eprintln("bloodglass: index error"); 1 }
+    }
+}
+
+/// CLI entry for the unified bloodglass binary.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if has_flag(args, "--help") || (args.len() > 0 && args[0] == "help") {
+            try { write_out(help_text())? } catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        if has_flag(args, "--version") || (args.len() > 0 && args[0] == "version") {
+            try { write_out("bloodglass $VERSION\n")? } catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        if args.len() == 0 {
+            provide { ui.WindowHost, ui.desktop.Host.Live, std.os.Libc } {
+                return cmd_gui(args)
+            }
+        }
+        match args[0] {
+            "index" => cmd_index(args),
+            "search" => cmd_search(args),
+            "mcp" => { provide { std.os.Libc } { cmd_mcp(args) } }
+            "bench" => cmd_bench(args),
+            _ => {
+                if has_flag(args, "--headless-render") {
+                    provide { ui.WindowHost } {
+                        cmd_headless(args)
+                    }
+                } else if args[0].starts_with("-") {
+                    std.sys.Stdio.eprintln("bloodglass: unknown option ${args[0]}")
+                    1
+                } else {
+                    provide { ui.WindowHost, ui.desktop.Host.Live, std.os.Libc } {
+                        cmd_gui(args)
+                    }
+                }
+            }
+        }
+    }
+}

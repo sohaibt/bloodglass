@@ -1,0 +1,133 @@
+namespace bloodglass.core
+
+/// Quick switcher hit.
+pub struct SwitchHit {
+    pub rel_path: str
+    pub title: str
+    pub score: i64
+    pub kind: str
+}
+
+/// Full-text search hit with a snippet.
+pub struct SearchHit {
+    pub rel_path: str
+    pub title: str
+    pub score: i64
+    pub snippet: str
+}
+
+/// Fuzzy quick switcher over titles, aliases, paths, and headings.
+pub fn quick_switch(idx: VaultIndex, query: str, limit: u64) -> Vec<SwitchHit> {
+    let matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
+    let ranked = matcher.rank_lines(query, idx.switch_labels.view_of(), limit, fuzzy.QueryMode.Fuzzy)
+    let out: Vec<SwitchHit> = []
+    let seen: Vec<str> = []
+    for r in ranked {
+        if r.index >= idx.switch_paths.len() { continue }
+        let path = idx.switch_paths[r.index].clone()
+        if seen.contains(path.clone()) { continue }
+        seen.push(path.clone())
+        let title = if lookup_note(idx, path) is .Some(n) { n.title.clone() } else { path.clone() }
+        out.push(SwitchHit {
+            rel_path: path
+            title
+            score: r.score
+            kind: idx.switch_kinds[r.index].clone()
+        })
+    }
+    out
+}
+
+priv fn snippet_of(body: str, query: str) -> str {
+    let lower_body = std.text.lower(body)
+    let lower_q = std.text.lower(query)
+    let at = try { lower_body.find(lower_q)? } catch { NotFound => 0 }
+    // Lower case can be longer than the original, so `at` can be past the end of `body`.
+    let from = std.num.min<u64>(if at > 40 { at - 40 } else { 0 }, body.len())
+    let start = std.text.floor_char_boundary(body, from)
+    let end = std.text.floor_char_boundary(body, std.num.min<u64>(start + 160, body.len()))
+    body[start..end].clone()
+}
+
+priv fn count_lower(hay_lower: str, needle_lower: str) -> u64 {
+    if needle_lower.is_empty() { return 0 }
+    if hay_lower.len() < needle_lower.len() { return 0 }
+    let last = hay_lower.len() - needle_lower.len()
+    let count: u64 = 0
+    let i: u64 = 0
+    while i <= last {
+        let matched = for j in 0..needle_lower.len() {
+            if hay_lower.byte(i + j) != needle_lower.byte(j) { break false }
+        } else {
+            true
+        }
+        if matched {
+            count += 1
+            i += needle_lower.len()
+        } else {
+            i += 1
+        }
+    }
+    count
+}
+
+priv fn worse_hit(a: SearchHit, b: SearchHit) -> bool {
+    if a.score != b.score { return a.score < b.score }
+    a.rel_path > b.rel_path
+}
+
+priv fn keep_hit(mut hits: Vec<SearchHit>, move hit: SearchHit, limit: u64) {
+    if limit == 0 { return }
+    if hits.len() < limit {
+        hits.push(move hit)
+        return
+    }
+    let worst: u64 = 0
+    for i in 1..hits.len() {
+        if worse_hit(hits[i], hits[worst]) { worst = i }
+    }
+    if worse_hit(hits[worst], hit) {
+        hits[worst] = move hit
+    }
+}
+
+/// Ranked full-text search with optional tag filter.
+pub fn search_notes(idx: VaultIndex, query: str, tag: Option<str>, limit: u64) -> Vec<SearchHit> {
+    let hits: Vec<SearchHit> = []
+    let q_lower = std.text.lower(query)
+    for n in idx.notes {
+        if tag is .Some(t) {
+            if !n.tags.contains(t) { continue }
+        }
+        let score: i64 = 0
+        let title_hits = count_lower(n.title_lower, q_lower)
+        let body_hits = count_lower(n.body_lower, q_lower)
+        score = (title_hits * 10 + body_hits).to_i64()
+        if n.title.contains(query) { score += 5 }
+        if score <= 0 { continue }
+        if limit == 0 { continue }
+        if hits.len() == limit {
+            let worst: u64 = 0
+            for i in 1..hits.len() {
+                if worse_hit(hits[i], hits[worst]) { worst = i }
+            }
+            let better = if score != hits[worst].score { score > hits[worst].score } else { n.rel_path < hits[worst].rel_path }
+            if !better { continue }
+        }
+        keep_hit(mut hits, move SearchHit {
+            rel_path: n.rel_path.clone()
+            title: n.title.clone()
+            score
+            snippet: ""
+        }, limit)
+    }
+    hits.sort_by { a, b =>
+        if a.score == b.score { std.text.cmp(a.rel_path, b.rel_path) } else { std.Ord.cmp(b.score, a.score) }
+    }
+    for i in 0..hits.len() {
+        if lookup_note(idx, hits[i].rel_path) is .Some(n) {
+            hits[i].snippet = snippet_of(n.body, query)
+        }
+    }
+    hits
+}

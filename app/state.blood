@@ -1,0 +1,499 @@
+namespace bloodglass
+
+/// Keyboard and pointer messages for the desktop app.
+@derive(Eq)
+pub enum Msg {
+    Nop
+    ToggleLeft
+    ToggleRight
+    TogglePreview
+    ToggleGraph
+    ToggleTheme
+    ToggleUnlinked
+    ToggleLocalGraph
+    OpenNote { path: str }
+    OpenWiki { target: str }
+    FilterTag { tag: str }
+    ClearTag
+    QuickOpen
+    CommandPalette
+    FullSearch
+    DailyNote
+    CloseOverlay
+    QueryEdit { text: str }
+    QuerySubmit
+    PickHit { ix: u64 }
+    ToggleLeftCmd
+    GraphPan { dx: f32, dy: f32 }
+    GraphZoom { delta: f32 }
+    GraphHover { id: u64 }
+    GraphClick { x: f32, y: f32 }
+    WatchTick
+    CollapseLeft
+    CollapseRight
+}
+
+/// Overlay kind shown above the 3-pane layout.
+@derive(Copy, Eq)
+pub enum Overlay {
+    None
+    Quick
+    Palette
+    Search
+}
+
+/// Live desktop session. Vault maps stay in `idx`.
+pub struct App {
+    pub vault: str
+    pub cache: str
+    pub idx: bloodglass.core.VaultIndex
+    pub current: str
+    pub src: str
+    pub left_open: bool
+    pub right_open: bool
+    pub preview: bool
+    pub graph_on: bool
+    pub graph_local: bool
+    pub dark: bool
+    pub overlay: Overlay
+    pub query: str
+    pub hits: Vec<str>
+    pub tag_filter: str
+    pub show_unlinked: bool
+    pub daily_folder: str
+    pub status: str
+    pub index_ms: f64
+    pub pan_x: f32
+    pub pan_y: f32
+    pub zoom: f32
+    pub hover_id: u64
+    pub layout: Vec<bloodglass.core.LayoutNode>
+}
+
+priv fn empty_index() -> bloodglass.core.VaultIndex {
+    bloodglass.core.VaultIndex {
+        vault_root: ""
+        cache_path: ""
+        notes: []
+        by_path: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"bloodglass-index"))
+        by_title: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"bloodglass-index"))
+        by_alias: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"bloodglass-index"))
+        by_tag: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"bloodglass-index"))
+        by_id_pos: std.Map.new()
+        switch_labels: []
+        switch_paths: []
+        switch_kinds: []
+        skipped: []
+        sip_key: std.crypto.SipKey.from_bytes(b"bloodglass-index")
+    }
+}
+
+/// Config path: `~/.config/bloodglass/config.toml` (never inside the vault).
+pub fn config_path() -> str needs { std.sys.Env } {
+    let home = std.sys.home_dir() ?? "/tmp"
+    std.path.join(std.path.join(home, ".config"), "bloodglass/config.toml")
+}
+
+priv fn ensure_parent_dir(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = try { std.path.parent(path)? } catch { NotFound => return }
+    if !parent.is_empty() && !std.sys.Fs.exists(parent)? {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+}
+
+/// Load recent vault and theme from config.toml.
+pub fn load_config() -> (str, bool, str) needs { std.sys.Fs, std.sys.Env } {
+    let path = config_path()
+    let snap = try { config.load_toml_file(path, true)? } catch {
+        config.Error { .. } => return ("", true, "daily")
+    }
+    let recent = if snap.get_str("recent_vault") is .Some(v) { v.to_owned() } else { "" }
+    let theme = if snap.get_str("theme") is .Some(v) { v.to_owned() } else { "dark" }
+    let daily = if snap.get_str("daily_folder") is .Some(v) { v.to_owned() } else { "daily" }
+    (recent, theme != "light", daily)
+}
+
+/// Persist recent vault and theme outside the vault.
+pub fn save_config(recent: str, dark: bool, daily: str) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let path = config_path()
+        ensure_parent_dir(path)?
+        let theme = if dark { "dark" } else { "light" }
+        let body = "recent_vault = "
+        body.push(toml.format_toml_string(recent))
+        body.push("\ntheme = ")
+        body.push(toml.format_toml_string(theme))
+        body.push("\ndaily_folder = ")
+        body.push(toml.format_toml_string(daily))
+        body.push("\n")
+        std.sys.write_text(path, body)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloodglass: could not save config")
+    }
+}
+
+/// Empty app used before a vault is opened.
+pub fn empty_app() -> App {
+    App {
+        vault: ""
+        cache: ""
+        idx: empty_index()
+        current: ""
+        src: ""
+        left_open: true
+        right_open: true
+        preview: true
+        graph_on: false
+        graph_local: true
+        dark: true
+        overlay: .None
+        query: ""
+        hits: []
+        tag_filter: ""
+        show_unlinked: false
+        daily_folder: "daily"
+        status: "Open a vault"
+        index_ms: 0.0
+        pan_x: 0.0
+        pan_y: 0.0
+        zoom: 1.0
+        hover_id: 0
+        layout: []
+    }
+}
+
+priv fn first_note(idx: bloodglass.core.VaultIndex) -> str {
+    if idx.notes.len() == 0 { return "" }
+    idx.notes[0].rel_path.clone()
+}
+
+/// Index a vault and open the first note.
+pub fn open_vault(vault: str, cache: Option<str>, dark: bool, daily: str) -> App needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bloodglass.core.VaultError, std.sys.IoError, std.Malformed, sql.Error } {
+    let t0 = std.perf.now_ns()
+    let idx = bloodglass.core.open_and_index(vault, cache)?
+    let t1 = std.perf.now_ns()
+    let app = empty_app()
+    app.vault = idx.vault_root.clone()
+    app.cache = idx.cache_path.clone()
+    app.idx = idx
+    app.dark = dark
+    app.daily_folder = daily.clone()
+    app.index_ms = (t1 - t0).to_f64() / 1_000_000.0
+    app.status = "Indexed"
+    let first = first_note(app.idx)
+    if !first.is_empty() {
+        app = open_note(move app, first)?
+    }
+    app = refresh_layout(move app)
+    if app.idx.skipped.len() > 0 { app.status = skipped_status(app.idx) }
+    app
+}
+
+/// A short status line about files that could not be read.
+priv fn skipped_status(idx: bloodglass.core.VaultIndex) -> str {
+    let n = idx.skipped.len()
+    if n == 1 { bloodglass.core.skipped_text(idx.skipped[0]) } else { "skipped $n files that cannot be read" }
+}
+
+/// Load a note into the viewer.
+pub fn open_note(move app: App, rel: str) -> App needs { std.sys.Fs } fails { bloodglass.core.VaultError, std.sys.IoError, std.Malformed } {
+    let path = bloodglass.core.resolve_safe_vault_path(app.vault, rel)?
+    let src = std.sys.Fs.read_text(path)?
+    app.current = rel.clone()
+    app.src = src
+    app.status = rel.clone()
+    app
+}
+
+priv fn with_sqlite(move app: App, rel: str) -> App needs { std.sys.Fs, sql.Db } {
+    try {
+        let idx = app.idx.clone()
+        app.idx = bloodglass.core.reindex_file(idx, rel)?
+    } catch {
+        bloodglass.core.VaultError.Escape | bloodglass.core.VaultError.Forbidden | bloodglass.core.VaultError.Missing | bloodglass.core.VaultError.Exists | bloodglass.core.VaultError.BadInput | bloodglass.core.VaultError.NoSection => app.status = "reindex failed"
+        bloodglass.core.VaultError.Io { .. } => app.status = "reindex failed"
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.Usage | sql.Error.Internal => app.status = "reindex failed"
+        sql.Error.Syntax { .. } | sql.Error.MigrationMismatch { .. } => app.status = "reindex failed"
+    }
+    app
+}
+
+/// Today's daily note path `YYYY-MM-DD.md`.
+pub fn daily_rel(folder: str) -> str needs { std.sys.Clock } {
+    let dt = std.time.local(std.sys.Clock.wall()) catch { std.sys.IoError { .. } => std.time.utc(std.sys.Clock.wall()) }
+    let day = std.time.format_date(dt.date)
+    if folder.is_empty() {
+        let name = day.clone()
+        name.push(".md")
+        return name
+    }
+    let rel = folder.clone()
+    rel.push("/")
+    rel.push(day)
+    rel.push(".md")
+    rel
+}
+
+/// Open or create today's daily note.
+pub fn open_daily(move app: App) -> App needs { std.sys.Fs, std.sys.Clock, sql.Db } {
+    let rel = daily_rel(app.daily_folder)
+    let fallback = app.clone()
+    try {
+        let abs = bloodglass.core.resolve_safe_vault_path(app.vault, rel)?
+        if !std.sys.Fs.exists(abs)? {
+            let body = "# "
+            body.push(rel)
+            body.push("\n")
+            let _ = bloodglass.core.create_note(app.vault, rel, body, false)?
+            app = with_sqlite(move app, rel)
+        }
+        app = open_note(move app, rel)?
+    } catch {
+        bloodglass.core.VaultError.Escape | bloodglass.core.VaultError.Forbidden | bloodglass.core.VaultError.Missing | bloodglass.core.VaultError.Exists | bloodglass.core.VaultError.BadInput | bloodglass.core.VaultError.NoSection => {
+            app = fallback
+            app.status = "daily note blocked"
+        }
+        bloodglass.core.VaultError.Io { .. } => {
+            app = fallback
+            app.status = "daily note failed"
+        }
+        std.sys.IoError { .. } => {
+            app = fallback
+            app.status = "daily note failed"
+        }
+        std.Malformed { .. } => {
+            app = fallback
+            app.status = "daily note failed"
+        }
+    }
+    app
+}
+
+priv fn refresh_hits(move app: App) -> App {
+    app.hits = []
+    if app.overlay is .Search {
+        let found = bloodglass.core.search_notes(app.idx, app.query, .None, 20)
+        for h in found { app.hits.push(h.rel_path.clone()) }
+    } else {
+        let found = bloodglass.core.quick_switch(app.idx, app.query, 20)
+        for h in found { app.hits.push(h.rel_path.clone()) }
+        if app.overlay is .Palette {
+            app.hits.push("Toggle theme")
+            app.hits.push("Toggle graph")
+            app.hits.push("Daily note")
+        }
+    }
+    app
+}
+
+/// Rebuild force-layout seeds for the current graph mode.
+pub fn refresh_layout(move app: App) -> App {
+    let ids: Vec<u64> = []
+    if app.graph_local && !app.current.is_empty() {
+        let neigh = bloodglass.core.graph_neighbors(app.idx, app.current, 2) catch { graph.Error.InvalidNode { .. } | graph.Error.InvalidEdge { .. } | graph.Error.CapacityExceeded | graph.Error.Cycle { .. } | graph.Error.NegativeWeight { .. } | graph.Error.NonFiniteWeight { .. } | graph.Error.NegativeCycle { .. } | graph.Error.DistanceOverflow => [] }
+        if neigh.len() == 0 {
+            for n in app.idx.notes { ids.push(n.id) }
+        } else {
+            for n in neigh { ids.push(n.id) }
+        }
+    } else {
+        for n in app.idx.notes { ids.push(n.id) }
+    }
+    app.layout = bloodglass.core.layout_seed(ids)
+    let edges = bloodglass.core.layout_edges(app.idx, .Some(ids))
+    for _i in 0..8 {
+        app.layout = bloodglass.core.layout_step(app.layout, edges, 10000.0)
+    }
+    app
+}
+
+/// Apply one UI message.
+pub fn update(move app: App, move msg: Msg) -> App needs { std.sys.Fs, std.sys.Clock, sql.Db } {
+    match move msg {
+        Msg.Nop => app,
+        Msg.ToggleLeft | Msg.CollapseLeft | Msg.ToggleLeftCmd => {
+            app.left_open = !app.left_open
+            app
+        }
+        Msg.ToggleRight | Msg.CollapseRight => {
+            app.right_open = !app.right_open
+            app
+        }
+        Msg.TogglePreview => {
+            app.preview = !app.preview
+            app
+        }
+        Msg.ToggleGraph => {
+            app.graph_on = !app.graph_on
+            refresh_layout(move app)
+        }
+        Msg.ToggleTheme => {
+            app.dark = !app.dark
+            app
+        }
+        Msg.ToggleUnlinked => {
+            app.show_unlinked = !app.show_unlinked
+            app
+        }
+        Msg.ToggleLocalGraph => {
+            app.graph_local = !app.graph_local
+            refresh_layout(move app)
+        }
+        Msg.OpenNote { path } => {
+            let fallback = app.clone()
+            try { open_note(move app, path)? } catch {
+                bloodglass.core.VaultError.Escape | bloodglass.core.VaultError.Forbidden | bloodglass.core.VaultError.Missing | bloodglass.core.VaultError.Exists | bloodglass.core.VaultError.BadInput | bloodglass.core.VaultError.NoSection => fallback
+                bloodglass.core.VaultError.Io { .. } => fallback
+                std.sys.IoError { .. } => fallback
+                std.Malformed { .. } => fallback
+            }
+        }
+        Msg.OpenWiki { target } => {
+            if bloodglass.core.resolve_link(app.idx, app.current, target) is .Some(id) {
+                let path = bloodglass.core.path_by_id(app.idx, id)
+                let fallback = app.clone()
+                try { open_note(move app, path)? } catch {
+                    bloodglass.core.VaultError.Escape | bloodglass.core.VaultError.Forbidden | bloodglass.core.VaultError.Missing | bloodglass.core.VaultError.Exists | bloodglass.core.VaultError.BadInput | bloodglass.core.VaultError.NoSection => fallback
+                    bloodglass.core.VaultError.Io { .. } => fallback
+                    std.sys.IoError { .. } => fallback
+                    std.Malformed { .. } => fallback
+                }
+            } else {
+                app
+            }
+        }
+        Msg.FilterTag { tag } => {
+            app.tag_filter = tag.clone()
+            app
+        }
+        Msg.ClearTag => {
+            app.tag_filter = ""
+            app
+        }
+        Msg.QuickOpen => {
+            app.overlay = .Quick
+            app.query = ""
+            refresh_hits(move app)
+        }
+        Msg.CommandPalette => {
+            app.overlay = .Palette
+            app.query = ""
+            refresh_hits(move app)
+        }
+        Msg.FullSearch => {
+            app.overlay = .Search
+            app.query = ""
+            refresh_hits(move app)
+        }
+        Msg.DailyNote => open_daily(move app),
+        Msg.CloseOverlay => {
+            app.overlay = .None
+            app
+        }
+        Msg.QueryEdit { text } => {
+            app.query = text.clone()
+            refresh_hits(move app)
+        }
+        Msg.QuerySubmit => {
+            if app.hits.len() > 0 {
+                let pick = app.hits[0].clone()
+                app.overlay = .None
+                apply_pick(move app, pick)
+            } else {
+                app.overlay = .None
+                app
+            }
+        }
+        Msg.PickHit { ix } => {
+            if ix < app.hits.len() {
+                let pick = app.hits[ix].clone()
+                app.overlay = .None
+                apply_pick(move app, pick)
+            } else {
+                app
+            }
+        }
+        Msg.GraphPan { dx, dy } => {
+            app.pan_x += dx
+            app.pan_y += dy
+            app
+        }
+        Msg.GraphZoom { delta } => {
+            app.zoom = std.f32.max(0.25, std.f32.min(4.0, app.zoom + delta))
+            app
+        }
+        Msg.GraphHover { id } => {
+            app.hover_id = id
+            app
+        }
+        Msg.GraphClick { x, y } => graph_click(move app, x, y),
+        Msg.WatchTick => app
+    }
+}
+
+priv fn apply_pick(move app: App, pick: str) -> App needs { std.sys.Fs, std.sys.Clock, sql.Db } {
+    if pick == "Toggle theme" { app.dark = !app.dark; return app }
+    if pick == "Toggle graph" { app.graph_on = !app.graph_on; return refresh_layout(move app) }
+    if pick == "Daily note" { return open_daily(move app) }
+    let fallback = app.clone()
+    try { open_note(move app, pick)? } catch {
+        bloodglass.core.VaultError.Escape | bloodglass.core.VaultError.Forbidden | bloodglass.core.VaultError.Missing | bloodglass.core.VaultError.Exists | bloodglass.core.VaultError.BadInput | bloodglass.core.VaultError.NoSection => fallback
+        bloodglass.core.VaultError.Io { .. } => fallback
+        std.sys.IoError { .. } => fallback
+        std.Malformed { .. } => fallback
+    }
+}
+
+priv fn graph_click(move app: App, x: f32, y: f32) -> App needs { std.sys.Fs } {
+    let hit = graph_hit(app, x, y)
+    if hit is .Some(id) {
+        let path = ""
+        for n in app.idx.notes {
+            if n.id == id {
+                path = n.rel_path.clone()
+                break
+            }
+        }
+        if !path.is_empty() {
+            let fallback = app.clone()
+            try { return open_note(move app, path)? } catch {
+                bloodglass.core.VaultError.Escape | bloodglass.core.VaultError.Forbidden | bloodglass.core.VaultError.Missing | bloodglass.core.VaultError.Exists | bloodglass.core.VaultError.BadInput | bloodglass.core.VaultError.NoSection => return fallback
+                bloodglass.core.VaultError.Io { .. } => return fallback
+                std.sys.IoError { .. } => return fallback
+                std.Malformed { .. } => return fallback
+            }
+        }
+    }
+    app
+}
+
+/// Hit-test a canvas click against laid-out nodes.
+pub fn graph_hit(app: App, x: f32, y: f32) -> Option<u64> {
+    let cx = 320.0 + app.pan_x
+    let cy = 240.0 + app.pan_y
+    for node in app.layout {
+        let nx = cx + node.pos.x * app.zoom
+        let ny = cy + node.pos.y * app.zoom
+        let dx = x - nx
+        let dy = y - ny
+        if dx * dx + dy * dy <= 100.0 { return .Some(node.id) }
+    }
+    .None
+}
+
+/// Visible file rows after the tag filter.
+pub fn visible_notes(app: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in app.idx.notes {
+        if !app.tag_filter.is_empty() && !n.tags.contains(app.tag_filter) { continue }
+        out.push(n.rel_path.clone())
+    }
+    out
+}
+
+/// Link and note counts for the stats badge.
+pub fn vault_stats(app: App) -> (u64, u64) {
+    let links: u64 = 0
+    for n in app.idx.notes { links += n.links.len() }
+    (app.idx.notes.len(), links)
+}

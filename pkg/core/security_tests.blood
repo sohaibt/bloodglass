@@ -1,0 +1,207 @@
+namespace bloodglass.core
+
+priv fn seed_vault() -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/vault/notes")?
+    std.sys.Fs.make_dir_all("/vault/.obsidian")?
+    std.sys.Fs.make_dir_all("/vault/.git")?
+    std.sys.write_text("/vault/notes/Hello.md", "Hello")?
+}
+
+test "security rejects escapes and forbidden folders" {
+    provide { std.sys.MemFs } {
+        seed_vault()?
+        let bad_dot: Option<str> = try { .Some(resolve_safe_vault_path("/vault", "../secret.md")?) } catch {
+            VaultError.Escape => .None
+            VaultError.Forbidden => .None
+            VaultError.Missing => .None
+            VaultError.Exists => .None
+            VaultError.BadInput | VaultError.NoSection => .None
+            VaultError.Io { .. } => .None
+            std.sys.IoError { .. } => .None
+        }
+        assert bad_dot is .None
+        let bad_obs: Option<str> = try { .Some(resolve_safe_vault_path("/vault", ".obsidian/app.json")?) } catch {
+            VaultError.Escape => .None
+            VaultError.Forbidden => .None
+            VaultError.Missing => .None
+            VaultError.Exists => .None
+            VaultError.BadInput | VaultError.NoSection => .None
+            VaultError.Io { .. } => .None
+            std.sys.IoError { .. } => .None
+        }
+        assert bad_obs is .None
+        let bad_git: Option<str> = try { .Some(resolve_safe_vault_path("/vault", ".git/config")?) } catch {
+            VaultError.Escape => .None
+            VaultError.Forbidden => .None
+            VaultError.Missing => .None
+            VaultError.Exists => .None
+            VaultError.BadInput | VaultError.NoSection => .None
+            VaultError.Io { .. } => .None
+            std.sys.IoError { .. } => .None
+        }
+        assert bad_git is .None
+        let ok = resolve_safe_vault_path("/vault", "notes/Hello.md")?
+        assert ok.contains("Hello.md")
+    }
+}
+
+test "security rejects symlink escape" {
+    provide { std.sys.MemFs } {
+        seed_vault()?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.write_text("/outside/leak.md", "nope")?
+        std.sys.Fs.symlink("/outside/leak.md", "/vault/notes/escape.md")?
+        let blocked: Option<str> = try { .Some(resolve_safe_vault_path("/vault", "notes/escape.md")?) } catch {
+            VaultError.Escape => .None
+            VaultError.Forbidden => .None
+            VaultError.Missing => .None
+            VaultError.Exists => .None
+            VaultError.BadInput | VaultError.NoSection => .None
+            VaultError.Io { .. } => .None
+            std.sys.IoError { .. } => .None
+        }
+        assert blocked is .None
+    }
+}
+
+test "create_note and append_note stay inside vault" {
+    provide { std.sys.MemFs } {
+        seed_vault()?
+        let created = create_note("/vault", "notes/New.md", "---\ntitle: New\ncustom: keep\n---\nBody\n", false)?
+        assert created.contains("New.md")
+        let again: Option<str> = try { .Some(create_note("/vault", "notes/New.md", "x", false)?) } catch {
+            VaultError.Exists => .None
+            VaultError.Escape => .None
+            VaultError.Forbidden => .None
+            VaultError.Missing => .None
+            VaultError.BadInput | VaultError.NoSection => .None
+            VaultError.Io { .. } => .None
+            std.sys.IoError { .. } => .None
+        }
+        assert again is .None
+        append_note("/vault", "notes/New.md", .None, "More\n")?
+        let text = std.sys.Fs.read_text("/vault/notes/New.md")?
+        assert text.contains("custom: keep")
+        assert text.contains("More")
+        let escaped: Option<str> = try { .Some(create_note("/vault", "../x.md", "x", true)?) } catch {
+            VaultError.Escape => .None
+            VaultError.Forbidden => .None
+            VaultError.Missing => .None
+            VaultError.Exists => .None
+            VaultError.BadInput | VaultError.NoSection => .None
+            VaultError.Io { .. } => .None
+            std.sys.IoError { .. } => .None
+        }
+        assert escaped is .None
+    }
+}
+
+test "security rejects ancestor symlink create" {
+    provide { std.sys.MemFs } {
+        seed_vault()?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.symlink("/outside", "/vault/sub")?
+        let blocked: Option<str> = try { .Some(create_note("/vault", "sub/nested/pwn.md", "pwn", false)?) } catch {
+            VaultError.Escape => .None
+            VaultError.Forbidden => .None
+            VaultError.Missing => .None
+            VaultError.Exists => .None
+            VaultError.BadInput | VaultError.NoSection => .None
+            VaultError.Io { .. } => .None
+            std.sys.IoError { .. } => .None
+        }
+        assert blocked is .None
+        assert !std.sys.Fs.exists("/outside/nested/pwn.md")?
+        let bad_case: Option<str> = try { .Some(resolve_safe_vault_path("/vault", ".GIT/config")?) } catch {
+            VaultError.Escape => .None
+            VaultError.Forbidden => .None
+            VaultError.Missing => .None
+            VaultError.Exists => .None
+            VaultError.BadInput | VaultError.NoSection => .None
+            VaultError.Io { .. } => .None
+            std.sys.IoError { .. } => .None
+        }
+        assert bad_case is .None
+        let bad_slash: Option<str> = try { .Some(resolve_safe_vault_path("/vault", "..\\secret.md")?) } catch {
+            VaultError.Escape => .None
+            VaultError.Forbidden => .None
+            VaultError.Missing => .None
+            VaultError.Exists => .None
+            VaultError.BadInput | VaultError.NoSection => .None
+            VaultError.Io { .. } => .None
+            std.sys.IoError { .. } => .None
+        }
+        assert bad_slash is .None
+    }
+}
+
+test "append_note keeps nested headings under the target section" {
+    provide { std.sys.MemFs } {
+        seed_vault()?
+        create_note("/vault", "notes/Sec.md", "## Section\nbody\n### Subsection\nsub\n## Next\nend\n", false)?
+        append_note("/vault", "notes/Sec.md", .Some("Section"), "added\n")?
+        let text = std.sys.Fs.read_text("/vault/notes/Sec.md")?
+        let sub_at = text.find("### Subsection")?
+        let added_at = text.find("added")?
+        let next_at = text.find("## Next")?
+        assert sub_at < added_at
+        assert added_at < next_at
+    }
+}
+
+test "property: traversal strings never resolve" {
+    provide { std.sys.MemFs } {
+        seed_vault()?
+        verify.property(verify.TrialOptions { trials: 32, seed: 7, name: "vault-path" }) { tape =>
+            let n = tape.uint_span(1, 6)
+            let rel = "notes/"
+            for _i in 0..n {
+                rel.push("../")
+            }
+            rel.push("x.md")
+            let got: Option<str> = try { .Some(resolve_safe_vault_path("/vault", rel)?) } catch {
+                VaultError.Escape => .None
+                VaultError.Forbidden => .None
+                VaultError.Missing => .None
+                VaultError.Exists => .None
+                VaultError.BadInput | VaultError.NoSection => .None
+                VaultError.Io { .. } => .None
+                std.sys.IoError { .. } => .None
+            }
+            got is .None
+        }
+    }
+}
+
+priv fn appended(before: str, section: str, extra: str) -> str needs { std.sys.Fs } fails { VaultError, std.sys.IoError, std.Malformed } {
+    std.sys.write_text("/vault/notes/S.md", before)?
+    append_note("/vault", "notes/S.md", .Some(section.clone()), extra)?
+    std.sys.Fs.read_text("/vault/notes/S.md")?
+}
+
+test "append_note under a section skips code blocks and keeps every other byte" {
+    provide { std.sys.MemFs } {
+        seed_vault()?
+        let fenced = "---\na: 1\n---\n```\n## Log\n```\n## Log\nold\n```\n## Not a heading\n```\n## Next\n"
+        assert appended(fenced, "Log", "new")? == "---\na: 1\n---\n```\n## Log\n```\n## Log\nold\n```\n## Not a heading\n```\nnew\n## Next\n"
+        // Mixed line endings stay mixed.
+        assert appended("one\n## Log\r\ntwo\n## Next\nend\n", "Log", "new")? == "one\n## Log\r\ntwo\nnew\r\n## Next\nend\n"
+        assert appended("## Log\nold", "## log", "new\n")? == "## Log\nold\nnew\n"
+        assert appended("## log\n## Log\n", "Log", "new\n")? == "## log\n## Log\nnew\n"
+    }
+}
+
+test "append_note writes nothing when the section is missing" {
+    provide { std.sys.MemFs } {
+        seed_vault()?
+        let refused = try { let _ = appended("## Log\n", "Lag", "new\n")?; false } catch {
+            VaultError.NoSection => true
+            VaultError.Escape | VaultError.Forbidden | VaultError.Missing | VaultError.Exists | VaultError.BadInput => false
+            VaultError.Io { .. } => false
+            std.sys.IoError { .. } => false
+            std.Malformed { .. } => false
+        }
+        assert refused
+        assert std.sys.Fs.read_text("/vault/notes/S.md")? == "## Log\n"
+    }
+}

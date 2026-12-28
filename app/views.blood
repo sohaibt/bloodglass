@@ -1,0 +1,223 @@
+namespace bloodglass
+
+priv fn theme_of(app: App) -> ui.Theme {
+    if app.dark { ui.Theme.dark() } else { ui.Theme.light() }
+}
+
+priv fn muted_style(mut v: ui.View<Msg>, app: App) -> ui.StyleId {
+    let th = theme_of(app)
+    v.style(ui.Style { color: .Some(th.muted) })
+}
+
+priv fn body_style(mut v: ui.View<Msg>, app: App) -> ui.StyleId {
+    let th = theme_of(app)
+    v.style(ui.Style { color: .Some(th.text) })
+}
+
+priv fn pane_style(mut v: ui.View<Msg>, app: App) -> ui.StyleId {
+    let th = theme_of(app)
+    v.style(ui.Style { bg: .Some(th.surface), pad: ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 8.0, specified: true } })
+}
+
+priv fn text_style(mut v: ui.View<Msg>, color: ui.Color, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: ui.Font.sized(size, face) })
+}
+
+priv fn draw_block(app: App, b: PreviewBlock, mut v: ui.View<Msg>) {
+    let th = theme_of(app)
+    let body = text_style(mut v, th.text, 13.0, ui.FACE_REGULAR)
+    match b.kind {
+        .Heading { level } => {
+            let size = if level == 1 { 24.0 } else if level == 2 { 19.0 } else if level == 3 { 16.0 } else { 14.0 }
+            v.text_box("t", b.text, .Fill, .Hug, text_style(mut v, th.text, size, ui.FACE_BOLD))
+        }
+        .Code => {
+            let pad = ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0, specified: true }
+            v.col("code", ui.Box { pad, style: v.style(ui.Style { bg: .Some(th.bg), radius: 4.0 }) }) { mut v =>
+                v.text_box("t", b.text, .Fill, .Hug, text_style(mut v, th.muted, 12.0, ui.FACE_MONO))
+            }
+        }
+        .Rule => v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(th.border) }) })
+        .Cells { header } => {
+            let tracks: Vec<ui.GridTrack> = Vec.filled<ui.GridTrack>(b.cells.len(), ui.GridTrack.Fr { n: 1.0 })
+            let face = if header { ui.FACE_BOLD } else { ui.FACE_REGULAR }
+            v.grid("cells", ui.Box { gap: 8.0 }, tracks.view_of()) { mut v =>
+                for i in 0..b.cells.len() { v.item_styled(i, b.cells[i], text_style(mut v, th.text, 13.0, face)) }
+            }
+        }
+        .Text => {
+            if b.quote { v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(th.border) }) }) }
+            if !b.marker.is_empty() { v.text("marker", b.marker, text_style(mut v, th.muted, 13.0, ui.FACE_REGULAR)) }
+            if b.link.is_empty() {
+                v.text_box("t", b.text, .Fill, .Hug, body)
+            } else {
+                // A button would cut long text off, so this is wrapped text with a click on it.
+                v.text_box("t", b.text, .Fill, .Hug, text_style(mut v, link_color(app), 13.0, ui.FACE_REGULAR))
+                v.on_click(Msg.OpenWiki { target: b.link.clone() })
+            }
+        }
+    }
+}
+
+priv fn draw_preview(app: App, mut v: ui.View<Msg>) {
+    let blocks = preview_blocks(app.src)
+    v.scroll("preview:${app.current}", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        for i in 0..blocks.len() {
+            let pad = ui.Insets { left: blocks[i].depth.to_f32() * 16.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true }
+            v.row_ix(i, ui.Box { w: .Fill, gap: 8.0, pad }) { mut v => draw_block(app, blocks[i], mut v) }
+        }
+    }
+}
+
+priv fn draw_left(app: App, mut v: ui.View<Msg>) {
+    let rows = visible_notes(app)
+    let stats = vault_stats(app)
+    let badge = ""
+    std.text.push_u64(mut badge, stats.0)
+    badge.push(" notes, ")
+    std.text.push_u64(mut badge, stats.1)
+    badge.push(" links, ")
+    std.text.push_u64(mut badge, app.index_ms.to_u64())
+    badge.push(" ms")
+    v.col("left", ui.Box { w: .Fixed { pt: 240.0 }, h: .Fill, gap: 6.0, style: pane_style(mut v, app) }) { mut v =>
+        v.row("left-h", ui.Box { gap: 6.0 }) { mut v =>
+            v.label("Vault")
+            v.button("hide-left", "Hide", Msg.ToggleLeft)
+        }
+        v.label_styled(badge, muted_style(mut v, app))
+        v.row("tags", ui.Box { gap: 4.0 }) { mut v =>
+            v.button("tag-all", "All", Msg.ClearTag)
+            let tags = bloodglass.core.list_tags(app.idx)
+            let shown: u64 = 0
+            for t in tags {
+                if shown >= 6 { break }
+                v.button(t.0, t.0, Msg.FilterTag { tag: t.0.clone() })
+                shown += 1
+            }
+        }
+        let n = rows.len()
+        let at = ui.ListAt { first: 0, end: n, anchor: 0, top: 0.0, sticky: .None, count: n }
+        v.list("files", ui.Box { h: .Fill }, at) { mut v =>
+            for i in 0..n {
+                let path = rows[i].clone()
+                v.button(path.clone(), path.clone(), Msg.OpenNote { path })
+            }
+        }
+    }
+}
+
+priv fn draw_center(app: App, mut v: ui.View<Msg>) {
+    v.col("center", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: pane_style(mut v, app) }) { mut v =>
+        v.row("center-h", ui.Box { gap: 6.0 }) { mut v =>
+            v.label(if app.current.is_empty() { "No note" } else { app.current })
+            v.label_styled("Read only", muted_style(mut v, app))
+            v.button("preview", if app.preview { "Source" } else { "Split" }, Msg.TogglePreview)
+            v.button("graph", "Graph", Msg.ToggleGraph)
+            v.button("theme", if app.dark { "Light" } else { "Dark" }, Msg.ToggleTheme)
+        }
+        if app.graph_on {
+            draw_graph_pane(app, mut v)
+        } else {
+            v.row("split", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                v.scroll("source:${app.current}", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.text_box("src", app.src, .Fill, .Hug, text_style(mut v, theme_of(app).muted, 12.0, ui.FACE_MONO))
+                }
+                if app.preview {
+                    draw_preview(app, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_right(app: App, mut v: ui.View<Msg>) {
+    v.col("right", ui.Box { w: .Fixed { pt: 260.0 }, h: .Fill, gap: 6.0, style: pane_style(mut v, app) }) { mut v =>
+        v.row("right-h", ui.Box { gap: 6.0 }) { mut v =>
+            v.label("Links")
+            v.button("hide-right", "Hide", Msg.ToggleRight)
+        }
+        v.button("unlinked", if app.show_unlinked { "Hide unlinked" } else { "Show unlinked" }, Msg.ToggleUnlinked)
+        v.label_styled("Backlinks", muted_style(mut v, app))
+        if !app.current.is_empty() {
+            let backs = bloodglass.core.list_backlinks(app.idx, app.current)
+            for i in 0..backs.len() {
+                let b = backs[i].clone()
+                let label = b.src_path.clone()
+                label.push(":")
+                std.text.push_u64(mut label, b.line_no)
+                label.push(" ")
+                label.push(b.snippet)
+                v.button("b$i", label, Msg.OpenNote { path: b.src_path.clone() })
+            }
+            if app.show_unlinked {
+                let um = bloodglass.core.unlinked_mentions(app.idx, app.current)
+                for u in um {
+                    v.button("u:${u.src_path}", u.src_path, Msg.OpenNote { path: u.src_path.clone() })
+                }
+            }
+            v.label_styled("Outgoing", muted_style(mut v, app))
+            let outs = bloodglass.core.outgoing_links(app.idx, app.current)
+            for i in 0..outs.len() {
+                let o = outs[i].clone()
+                let path = o.dst_path ?? o.raw_target
+                v.button("o$i", path, Msg.OpenWiki { target: o.raw_target.clone() })
+            }
+            v.label_styled("Outline", muted_style(mut v, app))
+            if bloodglass.core.lookup_note(app.idx, app.current) is .Some(n) {
+                for i in 0..n.headings.len() {
+                    let h = n.headings[i].clone()
+                    let label = ""
+                    std.text.push_u64(mut label, h.level)
+                    label.push(" ")
+                    label.push(h.text)
+                    v.label_styled(label, body_style(mut v, app))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_overlay(app: App, mut v: ui.View<Msg>) {
+    if app.overlay is .None { return }
+    v.col("overlay", ui.Box { w: .Fill, gap: 6.0, style: pane_style(mut v, app) }) { mut v =>
+        let title = if app.overlay is .Search { "Search" } else { if app.overlay is .Palette { "Commands" } else { "Quick switcher" } }
+        v.label(title)
+        v.field("query", "Query", app.query, ui.FieldSpec {}, query_edit)
+        v.button("go", "Open", Msg.QuerySubmit)
+        v.button("close-ov", "Close", Msg.CloseOverlay)
+        for i in 0..app.hits.len() {
+            let hit = app.hits[i].clone()
+            v.button(hit, hit, Msg.PickHit { ix: i })
+        }
+    }
+}
+
+priv fn query_edit(move text: str) -> Msg {
+    Msg.QueryEdit { text }
+}
+
+/// Draw the 3-pane Bloodglass window.
+pub fn draw(app: App, mut v: ui.View<Msg>) {
+    let th = theme_of(app)
+    let root = v.style(ui.Style { bg: .Some(th.bg), color: .Some(th.text) })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, Msg.QuickOpen)
+        v.key(.Char { ch: 'p' }, ui.Mods { cmd: true }, Msg.CommandPalette)
+        v.key(.Char { ch: 'f' }, ui.Mods { cmd: true, shift: true }, Msg.FullSearch)
+        v.key(.Char { ch: 'd' }, ui.Mods { cmd: true }, Msg.DailyNote)
+        v.key(.Char { ch: 'g' }, ui.Mods { cmd: true }, Msg.ToggleGraph)
+        v.key(.Escape, ui.Mods {}, Msg.CloseOverlay)
+        v.row("toolbar", ui.Box { gap: 6.0, pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0, specified: true } }) { mut v =>
+            if !app.left_open { v.button("show-left", "Files", Msg.ToggleLeft) }
+            v.label("Bloodglass")
+            v.label_styled(app.status, muted_style(mut v, app))
+            if !app.right_open { v.button("show-right", "Links", Msg.ToggleRight) }
+        }
+        draw_overlay(app, mut v)
+        v.row("panes", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            if app.left_open { draw_left(app, mut v) }
+            draw_center(app, mut v)
+            if app.right_open { draw_right(app, mut v) }
+        }
+    }
+}

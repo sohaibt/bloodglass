@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+export PATH="${HOME}/.blood/bin:${PATH}"
+cd "$ROOT"
+
+NOTES=10000
+LINKS=5
+SEED=1
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --notes)
+      NOTES="$2"
+      shift 2
+      ;;
+    --links-per-note)
+      LINKS="$2"
+      shift 2
+      ;;
+    --seed)
+      SEED="$2"
+      shift 2
+      ;;
+    *)
+      echo "unknown argument: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+mkdir -p "$ROOT/build"
+blood build bloodglass.main --release -o "$ROOT/build/bloodglass"
+BIN="$ROOT/build/bloodglass"
+SIZE="$(wc -c < "$BIN" | tr -d ' ')"
+echo "release binary: $BIN ($SIZE bytes)"
+"$BIN" bench --notes "$NOTES" --links-per-note "$LINKS" --seed "$SEED" --binary "$BIN" --markdown --json-out "$ROOT/build/bench.json"
+echo
+echo "JSON written to $ROOT/build/bench.json"
+cat "$ROOT/build/bench.json"
+echo

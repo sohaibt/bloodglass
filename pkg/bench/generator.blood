@@ -1,0 +1,92 @@
+namespace bloodglass.bench
+
+/// Deterministic LCG used by the synthetic vault generator.
+@derive(Copy)
+pub struct Rng {
+    pub state: u64
+}
+
+/// Seed a generator. A zero seed is replaced with a fixed non-zero value.
+pub fn rng_new(seed: u64) -> Rng {
+    let s = if seed == 0 { 1 } else { seed }
+    Rng { state: s }
+}
+
+@overflow(wrap)
+priv fn step(state: u64) -> u64 {
+    state * 6364136223846793005 + 1442695040888963407
+}
+
+/// Next pseudo-random u64.
+pub fn rng_next(mut rng: Rng) -> u64 {
+    rng.state = step(rng.state)
+    rng.state
+}
+
+priv fn rng_bounded(mut rng: Rng, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    rng_next(mut rng) % n
+}
+
+priv fn note_rel(i: u64) -> str {
+    let folder = i / 100
+    let name = "Note"
+    std.text.push_u64(mut name, i)
+    name.push(".md")
+    if folder == 0 {
+        name
+    } else {
+        let dir = "folder"
+        std.text.push_u64(mut dir, folder)
+        std.path.join(dir, name)
+    }
+}
+
+priv fn note_title(i: u64) -> str {
+    let t = "Note "
+    std.text.push_u64(mut t, i)
+    t
+}
+
+priv fn write_file(root: str, rel: str, body: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, rel)
+    let parent = try { std.path.parent(path)? } catch { NotFound => root.clone() }
+    if !std.sys.Fs.exists(parent)? { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.write_text(path, body)?
+}
+
+priv fn render_note(mut rng: Rng, i: u64, notes: u64, links_per_note: u64) -> str {
+    let title = note_title(i)
+    let tag_n = rng_bounded(mut rng, 5)
+    let alias = "Alias"
+    std.text.push_u64(mut alias, i)
+    let out = "---\ntitle: $title\ntags:\n  - topic"
+    std.text.push_u64(mut out, tag_n)
+    out.push("\naliases:\n  - $alias\ncreated: 2026-01-01\ncustom: keep-$i\n---\n# $title\n\n")
+    out.push("Synthetic note $i for Bloodglass benchmarks.\n\n")
+    out.push("## Links\n")
+    for k in 0..links_per_note {
+        let target = if notes == 0 { 0 } else { (i + k + 1) % notes }
+        out.push("See [[")
+        out.push(note_title(target))
+        out.push("]].\n")
+    }
+    out.push("\n```blood\n#fake-tag should stay inside the fence\nlet x = 1\n```\n\n")
+    out.push("```mermaid\ngraph TD\n  A-->B\n```\n\n")
+    out.push("Body tag #live/tag and more text for search Note.\n")
+    out
+}
+
+/// Write a deterministic synthetic Markdown vault.
+pub fn generate_vault(root: str, notes: u64, links_per_note: u64, seed: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(root)? { std.sys.Fs.make_dir_all(root)? }
+    let rng = rng_new(seed)
+    for i in 0..notes {
+        write_file(root, note_rel(i), render_note(mut rng, i, notes, links_per_note))?
+    }
+}
+
+/// Relative path of synthetic note `i`.
+pub fn synthetic_rel(i: u64) -> str {
+    note_rel(i)
+}

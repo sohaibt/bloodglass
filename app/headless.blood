@@ -1,0 +1,56 @@
+namespace bloodglass
+
+priv fn bgra_to_rgba(src: [u8], mut dst: Vec<u8>) {
+    let i: u64 = 0
+    while i + 3 < src.len() {
+        dst.push(src[i + 2])
+        dst.push(src[i + 1])
+        dst.push(src[i])
+        dst.push(src[i + 3])
+        i += 4
+    }
+}
+
+/// Render the Bloodglass UI to a PNG for `--headless-render`. `.None` when this machine has no way to draw it.
+pub fn render_png(move app: App, view: str) -> Option<Vec<u8>> needs { ui.WindowHost } fails { image.Error } {
+    if view == "graph" { app.graph_on = true }
+    if view == "source" { app.preview = false }
+    if view == "split" { app.preview = true; app.graph_on = false }
+    let theme = if app.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    let sh = ui.Window.open(960.0, 640.0, "Bloodglass", theme, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() { return .None }
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    scene.prefer(.Instant)
+    let kind = scene.step_host_text_with(app, mut sh, sh.host_text(), draw)
+    let _ = sh.present_offscreen(mut scene, kind, false)
+    let sz = sh.pixel_size()
+    if sz.is_empty() {
+        sh.close()
+        return .None
+    }
+    let total = sz.byte_len()
+    let buf: buf<u8> = std.buf.filled<u8>(total, 0u8)
+    let n = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut buf, 0u64, total)
+        sh.read_pixels(mut dst)
+    }
+    sh.close()
+    if n == 0 { return .None }
+    let raw: Vec<u8> = []
+    for i in 0..n { raw.push(std.buf.get(buf, i)) }
+    let rgba: Vec<u8> = []
+    bgra_to_rgba(raw.view_of(), mut rgba)
+    .Some(image.png_encode(image.Image { w: sz.w, h: sz.h, pixels: rgba })?)
+}
+
+/// Write a headless PNG to `out_path`.
+pub fn write_headless(move app: App, out_path: str, view: str) -> () needs { ui.WindowHost, std.sys.Fs } fails { image.Error, std.sys.IoError } {
+    let .Some(png) = render_png(move app, view)? else { fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: out_path.clone() } }
+    if !png_ok(png) { fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: out_path.clone() } }
+    std.sys.Fs.write(out_path, png)?
+}
+
+/// True when bytes start with a PNG signature and are non-empty.
+pub fn png_ok(bytes: Vec<u8>) -> bool {
+    bytes.len() > 8 && bytes[0] == 137 && bytes[1] == 80 && bytes[2] == 78 && bytes[3] == 71
+}

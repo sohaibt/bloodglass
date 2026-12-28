@@ -1,0 +1,226 @@
+namespace bloodglass.core
+
+/// Vault write and path errors.
+@derive(Eq)
+pub enum VaultError {
+    Escape
+    Forbidden
+    Missing
+    Exists
+    BadInput
+    NoSection
+    Io { msg: str }
+}
+
+priv fn slash_norm(rel: str) -> str {
+    rel.replace("\\", "/")
+}
+
+priv fn is_forbidden_name(seg: str) -> bool {
+    std.text.eq_ignore_ascii_case(seg, ".git") || std.text.eq_ignore_ascii_case(seg, ".obsidian")
+}
+
+priv fn has_dotdot(rel: str) -> bool {
+    let parts = slash_norm(rel).split("/")
+    for p in parts {
+        if p == ".." { return true }
+    }
+    false
+}
+
+priv fn has_forbidden_segment(rel: str) -> bool {
+    let parts = slash_norm(rel).split("/")
+    for p in parts {
+        if is_forbidden_name(p) { return true }
+    }
+    false
+}
+
+priv fn is_under(child: str, root: str) -> bool {
+    if child == root { return true }
+    let prefix = root.clone()
+    prefix.push("/")
+    child.starts_with(prefix)
+}
+
+priv fn canonical_root(vault_root: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(vault_root)? } catch {
+        std.sys.IoError { .. } => std.path.normalize(vault_root)
+    }
+}
+
+priv fn check_resolved(root: str, abs: str) -> () needs { std.sys.Fs } fails { VaultError, std.sys.IoError } {
+    if !std.sys.Fs.exists(abs)? { return }
+    let st = try { std.sys.Fs.lstat(abs)? } catch {
+        std.sys.IoError { .. } => return
+    }
+    let real = try { std.sys.Fs.resolve(abs)? } catch {
+        std.sys.IoError { .. } => abs.clone()
+    }
+    if !is_under(real, root) { fail VaultError.Escape }
+    if has_forbidden_segment(std.path.relative(root, real)) { fail VaultError.Forbidden }
+    if st.kind is .Symlink {
+        if !is_under(real, root) { fail VaultError.Escape }
+    }
+}
+
+priv fn check_existing_prefixes(root: str, rel_path: str) -> () needs { std.sys.Fs } fails { VaultError, std.sys.IoError } {
+    let parts = slash_norm(rel_path).split("/")
+    let acc = root.clone()
+    for p in parts {
+        if p.is_empty() || p == "." { continue }
+        acc = std.path.join(acc, p)
+        check_resolved(root, acc)?
+    }
+}
+
+/// Resolve a vault-relative path and reject escapes, `.git/`, and `.obsidian/`.
+pub fn resolve_safe_vault_path(vault_root: str, rel_path: str) -> str needs { std.sys.Fs } fails { VaultError, std.sys.IoError } {
+    if rel_path.is_empty() { fail VaultError.BadInput }
+    let rel = slash_norm(rel_path)
+    if std.path.is_abs(rel) { fail VaultError.Escape }
+    if has_dotdot(rel) { fail VaultError.Escape }
+    if has_forbidden_segment(rel) { fail VaultError.Forbidden }
+    let root = canonical_root(vault_root)
+    let joined = std.path.join(root, rel)
+    let normalized = std.path.normalize(joined)
+    if !is_under(normalized, root) { fail VaultError.Escape }
+    check_existing_prefixes(root, rel)?
+    check_resolved(root, normalized)?
+    normalized
+}
+
+/// The real path of a vault folder: no trailing slash, `..`, or symlink. The index, the cache, and
+/// the file watcher all compare paths with it. Fails `Missing` when there is no such folder.
+pub fn vault_dir(vault_root: str) -> str needs { std.sys.Fs } fails { VaultError } {
+    try {
+        let real = std.sys.Fs.resolve(vault_root)?
+        if std.sys.Fs.stat(real)?.kind is .Dir { return real }
+    } catch {
+        std.sys.IoError { .. } => fail VaultError.Missing
+    }
+    fail VaultError.Missing
+}
+
+/// Write text via a sibling `.bloodglass.tmp` file, then rename. A symlink keeps pointing at its file.
+pub fn atomic_write_text(link: str, content: str) -> () needs { std.sys.Fs } fails { VaultError, std.sys.IoError } {
+    let path = try { std.sys.Fs.resolve(link)? } catch { std.sys.IoError { .. } => link.clone() }
+    let tmp = path.clone()
+    tmp.push(".bloodglass.tmp")
+    let bytes = std.bytes.of_str(content)
+    std.sys.Fs.write(tmp, bytes)?
+    try {
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            if std.sys.Fs.exists(tmp)? {
+                std.sys.Fs.remove(tmp)?
+            }
+            fail VaultError.Io { msg: "rename" }
+        }
+    }
+}
+
+priv fn ensure_parent(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = try { std.path.parent(path)? } catch { NotFound => return }
+    if parent.is_empty() { return }
+    if !std.sys.Fs.exists(parent)? {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+}
+
+/// Create a note inside the vault with an atomic write.
+pub fn create_note(vault_root: str, rel_path: str, content: str, overwrite: bool) -> str needs { std.sys.Fs } fails { VaultError, std.sys.IoError } {
+    let path = resolve_safe_vault_path(vault_root, rel_path)?
+    if std.sys.Fs.exists(path)? && !overwrite { fail VaultError.Exists }
+    ensure_parent(path)?
+    atomic_write_text(path, content)?
+    path
+}
+
+priv fn find_note_path(vault_root: str, path_or_title: str) -> str needs { std.sys.Fs } fails { VaultError, std.sys.IoError } {
+    let direct = if path_or_title.ends_with(".md") { path_or_title.clone() } else {
+        let p = path_or_title.clone()
+        p.push(".md")
+        p
+    }
+    let resolved = resolve_safe_vault_path(vault_root, direct)?
+    if std.sys.Fs.exists(resolved)? {
+        return resolved
+    }
+    fail VaultError.Missing
+}
+
+/// The heading a caller means by `section`: `Name` or `## Name`, an exact match before one that only
+/// differs in letter case.
+priv fn find_section(headings: Vec<Heading>, section: str) -> Option<u64> {
+    let wanted = if heading_of(section, 1) is .Some(h) { h.text } else { section.trim() }
+    let loose: Option<u64> = .None
+    for i in 0..headings.len() {
+        if headings[i].text == wanted { return .Some(i) }
+        if loose is .None && std.text.lower(headings[i].text) == std.text.lower(wanted) { loose = .Some(i) }
+    }
+    loose
+}
+
+/// Put `extra` at the end of a section. Every other byte of `src` stays as it is.
+priv fn append_under_section(src: str, section: str, extra: str) -> str fails { VaultError } {
+    let parsed = parse_note(src)
+    let .Some(at) = find_section(parsed.headings, section) else { fail VaultError.NoSection }
+    let next: Option<u64> = .None
+    for i in (at + 1)..parsed.headings.len() {
+        if parsed.headings[i].level <= parsed.headings[at].level {
+            next = .Some(parsed.headings[i].line_no)
+            break
+        }
+    }
+    let .Some(line_no) = next else { return append_to_end(src, extra) }
+    let lines = src.split("\n")
+    // Heading lines are counted from the body, so add the frontmatter lines above it.
+    let above = if parsed.frontmatter_raw.is_empty() { 0 } else { parsed.frontmatter_raw.split("\n").len() }
+    let cut = above + line_no - 1
+    let out = std.text.join(lines.slice(0, cut), "\n")
+    let nl = if parsed.newline is .Crlf { "\r\n" } else { "\n" }
+    out.push("\n")
+    out.push(with_newlines(extra, parsed.newline))
+    out.push(nl)
+    out.push(std.text.join(lines.slice(cut, lines.len()), "\n"))
+    out
+}
+
+priv fn with_newlines(text: str, nl: Newline) -> str {
+    let unix = text.replace("\r\n", "\n")
+    if nl is .Crlf { unix.replace("\n", "\r\n") } else { unix }
+}
+
+priv fn append_to_end(src: str, extra: str) -> str {
+    let nl = detect_newline(src)
+    let out = src.clone()
+    if !out.is_empty() && !out.ends_with("\n") { out.push(if nl is .Crlf { "\r\n" } else { "\n" }) }
+    out.push(with_newlines(extra, nl))
+    out
+}
+
+priv fn append_at_path(path: str, section: Option<str>, content: str) -> str needs { std.sys.Fs } fails { VaultError, std.sys.IoError, std.Malformed } {
+    let src = std.sys.Fs.read_text(path)?
+    let next = if section is .Some(name) { append_under_section(src, name, content)? } else { append_to_end(src, content) }
+    atomic_write_text(path, next)?
+    path.clone()
+}
+
+/// Append content to a note, optionally under a heading. Fails `NoSection` and writes nothing when
+/// the note has no such heading.
+pub fn append_note(vault_root: str, path_or_title: str, section: Option<str>, content: str) -> str needs { std.sys.Fs } fails { VaultError, std.sys.IoError, std.Malformed } {
+    let path = find_note_path(vault_root, path_or_title)?
+    append_at_path(path, section, content)?
+}
+
+/// Append using the vault index so titles resolve to nested paths.
+/// Fails `BadInput` and writes nothing when the name fits more than one note.
+pub fn append_note_indexed(idx: VaultIndex, path_or_title: str, section: Option<str>, content: str) -> str needs { std.sys.Fs } fails { VaultError, std.sys.IoError, std.Malformed } {
+    let targets = write_targets(idx, path_or_title)
+    if targets.len() == 0 { fail VaultError.Missing }
+    if targets.len() > 1 { fail VaultError.BadInput }
+    let path = resolve_safe_vault_path(idx.vault_root, targets[0].rel_path)?
+    append_at_path(path, section, content)?
+}

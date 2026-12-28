@@ -1,0 +1,474 @@
+namespace bloodglass.mcp
+
+priv fn write_note(root: str, rel: str, body: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, rel)
+    let parent = try { std.path.parent(path)? } catch { NotFound => root.clone() }
+    if !std.sys.Fs.exists(parent)? { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.write_text(path, body)?
+}
+
+priv fn seed(vault: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(vault)?
+    write_note(vault, "Alpha.md", "---\ntitle: Alpha\ntags:\n  - core\ncustom: keep\n---\n# Alpha\nLink to [[Beta]].\nHello vault.\n")?
+    write_note(vault, "notes/Beta.md", "---\ntitle: Beta\n---\n# Beta\nBack to [[Alpha]].\n")?
+    std.sys.Fs.make_dir_all(std.path.join(vault, ".obsidian"))?
+    std.sys.write_text(std.path.join(vault, ".obsidian/app.json"), "{}")?
+}
+
+priv fn result_text(r: mcp.Tool.Result) -> str {
+    if r.content.len() == 0 { return "" }
+    match r.content[0] {
+        .Text { text } => text.clone()
+        _ => ""
+    }
+}
+
+test "mcp tools cover search read backlinks graph tags create append" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-mcp")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("index.sqlite")?
+        seed(vault)?
+        provide { sql.sqlite.Open(cache.clone(), sql.sqlite.OpenOptions {}) } {
+            let idx = bloodglass.core.index_vault(vault, cache)?
+            let server = Server { idx: move idx, read_only: false }
+            let search = call_tool(mut server, "search_notes", r#"{"query":"Hello"}"#)
+            assert !search.is_error()
+            assert result_text(search).contains("Alpha.md")
+            let read = call_tool(mut server, "read_note", r#"{"path_or_title":"Alpha"}"#)
+            assert !read.is_error()
+            assert result_text(read).contains("custom")
+            assert result_text(read).contains("Beta")
+            let backs = call_tool(mut server, "list_backlinks", r#"{"path_or_title":"Alpha"}"#)
+            assert !backs.is_error()
+            assert result_text(backs).contains("notes/Beta.md")
+            let graph = call_tool(mut server, "graph_neighbors", r#"{"path_or_title":"Alpha","depth":1}"#)
+            assert !graph.is_error()
+            assert result_text(graph).contains("nodes")
+            let tags = call_tool(mut server, "list_tags", r#"{}"#)
+            assert !tags.is_error()
+            assert result_text(tags).contains("core")
+            let created = call_tool(mut server, "create_note", r#"{"path":"notes/Gamma.md","content":"---\ntitle: Gamma\n---\n# Gamma\nNew.\n"}"#)
+            assert !created.is_error()
+            assert std.sys.Fs.exists(std.path.join(vault, "notes/Gamma.md"))?
+            let appended = call_tool(mut server, "append_note", r#"{"path_or_title":"Gamma","content":"More.\n"}"#)
+            assert !appended.is_error()
+            let text = std.sys.Fs.read_text(std.path.join(vault, "notes/Gamma.md"))?
+            assert text.contains("More.")
+        }
+    }
+}
+
+test "mcp read-only rejects writes and traversal is rejected" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-mcp-ro")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("index.sqlite")?
+        seed(vault)?
+        provide { sql.sqlite.Open(cache.clone(), sql.sqlite.OpenOptions {}) } {
+            let idx = bloodglass.core.index_vault(vault, cache)?
+            let server = Server { idx: move idx, read_only: true }
+            let created = call_tool(mut server, "create_note", r#"{"path":"Nope.md","content":"x"}"#)
+            assert created.is_error()
+            assert result_text(created).contains("read-only")
+            assert !std.sys.Fs.exists(std.path.join(vault, "Nope.md"))?
+            let appended = call_tool(mut server, "append_note", r#"{"path_or_title":"Alpha","content":"x"}"#)
+            assert appended.is_error()
+            let before = std.sys.Fs.read_text(std.path.join(vault, "Alpha.md"))?
+            assert !before.contains("\nx")
+            let trav = call_tool(mut server, "read_note", r#"{"path_or_title":"../secret.md"}"#)
+            assert trav.is_error()
+            let obs = call_tool(mut server, "create_note", r#"{"path":".obsidian/pwn.md","content":"x"}"#)
+            assert obs.is_error()
+            assert std.sys.Fs.exists(std.path.join(vault, ".obsidian/app.json"))?
+            let git = call_tool(mut server, "create_note", r#"{"path":".git/config","content":"x"}"#)
+            assert git.is_error()
+        }
+    }
+}
+
+test "mcp session lists seven tools" {
+    provide { std.sys.Host } {
+        let cat = catalog()?
+        assert cat.tools().len() == 7
+        let session = mcp.Session.new(mcp.Session.Config.new("bloodglass", "0.1.0"), move cat)?
+        let init = session.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#))
+        assert init is .None
+        let outs = session.take_outbound()
+        assert outs.len() >= 1
+        let _ = session.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#))
+        let listed = session.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#))
+        assert listed is .None
+        let list_out = session.take_outbound()
+        assert list_out.len() >= 1
+        let payload = list_out[0].bytes.to_str()?
+        assert payload.contains("search_notes")
+        assert payload.contains("append_note")
+    }
+}
+
+test "append_note never guesses between notes that share a name" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-mcp-ambiguous")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("index.sqlite")?
+        std.sys.Fs.make_dir_all(vault)?
+        // "Projects" is a first heading, a file name, and an alias.
+        write_note(vault, "daily/Today.md", "# Projects\nToday\n")?
+        write_note(vault, "work/Projects.md", "List\n")?
+        write_note(vault, "zz/Old.md", "---\naliases:\n  - Projects\n---\nOld\n")?
+        // "Root" is a note at the vault root and a nested note.
+        write_note(vault, "Root.md", "Top\n")?
+        write_note(vault, "sub/Root.md", "Nested\n")?
+        // "Solo" fits one note only.
+        write_note(vault, "sub/Solo.md", "# Solo\n")?
+        provide { sql.sqlite.Open(cache.clone(), sql.sqlite.OpenOptions {}) } {
+            let idx = bloodglass.core.index_vault(vault, cache)?
+            let server = Server { idx: move idx, read_only: false }
+            let shared = call_tool(mut server, "append_note", r#"{"path_or_title":"projects","content":"NEW\n"}"#)
+            assert shared.is_error()
+            let msg = result_text(shared)
+            assert msg.contains("daily/Today.md")
+            assert msg.contains("work/Projects.md")
+            assert msg.contains("zz/Old.md")
+            let root = call_tool(mut server, "append_note", r#"{"path_or_title":"Root","content":"NEW\n"}"#)
+            assert root.is_error()
+            for rel in ["daily/Today.md", "work/Projects.md", "zz/Old.md", "Root.md", "sub/Root.md"] {
+                assert !std.sys.Fs.read_text(std.path.join(vault, rel))?.contains("NEW")
+            }
+            let by_path = call_tool(mut server, "append_note", r#"{"path_or_title":"work/Projects.md","content":"NEW\n"}"#)
+            assert !by_path.is_error()
+            assert std.sys.Fs.read_text(std.path.join(vault, "work/Projects.md"))?.contains("NEW")
+            let by_root_path = call_tool(mut server, "append_note", r#"{"path_or_title":"Root.md","content":"NEW\n"}"#)
+            assert !by_root_path.is_error()
+            assert std.sys.Fs.read_text(std.path.join(vault, "Root.md"))?.contains("NEW")
+            assert !std.sys.Fs.read_text(std.path.join(vault, "sub/Root.md"))?.contains("NEW")
+            let solo = call_tool(mut server, "append_note", r#"{"path_or_title":"Solo","content":"NEW\n"}"#)
+            assert !solo.is_error()
+            assert std.sys.Fs.read_text(std.path.join(vault, "sub/Solo.md"))?.contains("NEW")
+            let gone = call_tool(mut server, "append_note", r#"{"path_or_title":"Nobody","content":"NEW\n"}"#)
+            assert gone.is_error()
+            assert result_text(gone).contains("not found")
+        }
+    }
+}
+
+test "append_note still refuses a shared name after create_note adds the second note" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-mcp-ambiguous2")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("index.sqlite")?
+        std.sys.Fs.make_dir_all(vault)?
+        write_note(vault, "work/Meeting.md", "# Meeting\nOld\n")?
+        provide { sql.sqlite.Open(cache.clone(), sql.sqlite.OpenOptions {}) } {
+            let idx = bloodglass.core.index_vault(vault, cache)?
+            let server = Server { idx: move idx, read_only: false }
+            let made = call_tool(mut server, "create_note", r##"{"path":"Meeting.md","content":"# Meeting\nNew\n"}"##)
+            assert !made.is_error()
+            let shared = call_tool(mut server, "append_note", r#"{"path_or_title":"Meeting","content":"NEW LINE\n"}"#)
+            assert shared.is_error()
+            assert result_text(shared).contains("work/Meeting.md")
+            assert !std.sys.Fs.read_text(std.path.join(vault, "Meeting.md"))?.contains("NEW LINE")
+            let by_path = call_tool(mut server, "append_note", r#"{"path_or_title":"work/Meeting.md","content":"NEW LINE\n"}"#)
+            assert !by_path.is_error()
+            assert std.sys.Fs.read_text(std.path.join(vault, "work/Meeting.md"))?.contains("NEW LINE")
+        }
+    }
+}
+
+priv fn remove_note(root: str, rel: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(std.path.join(root, rel))?
+}
+
+priv fn call_text(mut server: Server, name: str, args: str) -> str needs { std.sys.Fs, std.sys.Random, sql.Db } {
+    result_text(call_tool(mut server, name, args))
+}
+
+test "a running server sees notes changed outside bloodglass" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-mcp-live")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("index.sqlite")?
+        seed(vault)?
+        provide { sql.sqlite.Open(cache.clone(), sql.sqlite.OpenOptions {}) } {
+            let idx = bloodglass.core.index_vault(vault, cache)?
+            let server = Server { idx: move idx, read_only: true }
+            // Added.
+            write_note(vault, "notes/New.md", "# New\nzebra [[Alpha]]\n")?
+            assert call_text(mut server, "search_notes", r#"{"query":"zebra"}"#).contains("notes/New.md")
+            assert call_text(mut server, "read_note", r#"{"path_or_title":"New"}"#).contains("zebra")
+            assert call_text(mut server, "list_backlinks", r#"{"path_or_title":"Alpha"}"#).contains("notes/New.md")
+            // Edited: the new text and link are seen, and the old ones are gone.
+            write_note(vault, "notes/New.md", "# New\ngiraffe #wild [[Beta]]\n")?
+            assert call_text(mut server, "search_notes", r#"{"query":"giraffe"}"#).contains("notes/New.md")
+            assert !call_text(mut server, "search_notes", r#"{"query":"zebra"}"#).contains("notes/New.md")
+            assert !call_text(mut server, "list_backlinks", r#"{"path_or_title":"Alpha"}"#).contains("notes/New.md")
+            assert call_text(mut server, "list_backlinks", r#"{"path_or_title":"Beta"}"#).contains("notes/New.md")
+            assert call_text(mut server, "list_tags", r#"{}"#).contains("wild")
+            // Renamed.
+            std.sys.Fs.rename(std.path.join(vault, "notes/New.md"), std.path.join(vault, "Moved.md"))?
+            let found = call_text(mut server, "search_notes", r#"{"query":"giraffe"}"#)
+            assert found.contains("Moved.md")
+            assert !found.contains("notes/New.md")
+            // Deleted.
+            remove_note(vault, "Moved.md")?
+            assert !call_text(mut server, "search_notes", r#"{"query":"giraffe"}"#).contains("Moved.md")
+            assert call_tool(mut server, "read_note", r#"{"path_or_title":"Moved.md"}"#).is_error()
+            assert !call_text(mut server, "list_tags", r#"{}"#).contains("wild")
+            assert !call_tool(mut server, "read_note", r#"{"path_or_title":"Alpha"}"#).is_error()
+        }
+    }
+}
+
+test "append_note refuses a shared name when the second note was added outside bloodglass" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-mcp-live2")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("index.sqlite")?
+        std.sys.Fs.make_dir_all(vault)?
+        write_note(vault, "work/Projects.md", "List\n")?
+        provide { sql.sqlite.Open(cache.clone(), sql.sqlite.OpenOptions {}) } {
+            let idx = bloodglass.core.index_vault(vault, cache)?
+            let server = Server { idx: move idx, read_only: false }
+            write_note(vault, "Projects.md", "Top\n")?
+            let shared = call_tool(mut server, "append_note", r#"{"path_or_title":"Projects","content":"NEW\n"}"#)
+            assert shared.is_error()
+            assert result_text(shared).contains("work/Projects.md")
+            assert !std.sys.Fs.read_text(std.path.join(vault, "work/Projects.md"))?.contains("NEW")
+            assert !std.sys.Fs.read_text(std.path.join(vault, "Projects.md"))?.contains("NEW")
+            // The older note with the same name can still be found (it must not be hidden).
+            assert !call_tool(mut server, "read_note", r#"{"path_or_title":"work/Projects.md"}"#).is_error()
+        }
+    }
+}
+
+test "links of a note added while the server runs are still there after a restart" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-mcp-live3")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("index.sqlite")?
+        seed(vault)?
+        provide { sql.sqlite.Open(cache.clone(), sql.sqlite.OpenOptions {}) } {
+            let idx = bloodglass.core.index_vault(vault, cache)?
+            let server = Server { idx: move idx, read_only: false }
+            write_note(vault, "Outside.md", "See [[Alpha]].\n")?
+            let made = call_tool(mut server, "create_note", r#"{"path":"Inside.md","content":"See [[Alpha]].\n"}"#)
+            assert !made.is_error()
+        }
+        provide { sql.sqlite.Open(cache.clone(), sql.sqlite.OpenOptions {}) } {
+            let idx = bloodglass.core.index_vault(vault, cache)?
+            let server = Server { idx: move idx, read_only: true }
+            let backs = call_text(mut server, "list_backlinks", r#"{"path_or_title":"Alpha"}"#)
+            assert backs.contains("Outside.md")
+            assert backs.contains("Inside.md")
+        }
+    }
+}
+
+test "one unreadable new note does not stop a running server" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-mcp-live4")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("index.sqlite")?
+        seed(vault)?
+        provide { sql.sqlite.Open(cache.clone(), sql.sqlite.OpenOptions {}) } {
+            let idx = bloodglass.core.index_vault(vault, cache)?
+            let server = Server { idx: move idx, read_only: true }
+            let bad: Vec<u8> = [99, 97, 102, 233, 10]
+            std.sys.Fs.write(std.path.join(vault, "bad.md"), bad)?
+            write_note(vault, "Good.md", "zebra\n")?
+            assert call_text(mut server, "search_notes", r#"{"query":"zebra"}"#).contains("Good.md")
+            // A vault that is gone for a moment does not empty the index.
+            let away = tmp.join("away")?
+            std.sys.Fs.rename(vault, away)?
+            assert call_text(mut server, "search_notes", r#"{"query":"zebra"}"#).contains("Good.md")
+            std.sys.Fs.rename(away, vault)?
+            assert call_text(mut server, "read_note", r#"{"path_or_title":"Good"}"#).contains("zebra")
+        }
+    }
+}
+
+test "many outside changes at once are all seen" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-mcp-live5")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("index.sqlite")?
+        seed(vault)?
+        provide { sql.sqlite.Open(cache.clone(), sql.sqlite.OpenOptions {}) } {
+            let idx = bloodglass.core.index_vault(vault, cache)?
+            let server = Server { idx: move idx, read_only: true }
+            for i in 0..100 {
+                write_note(vault, "bulk/N$i.md", "pangolin$i [[Alpha]]\n")?
+            }
+            assert call_text(mut server, "search_notes", r#"{"query":"pangolin77"}"#).contains("bulk/N77.md")
+            for i in 0..100 { remove_note(vault, "bulk/N$i.md")? }
+            write_note(vault, "bulk/last.md", "pangolin-last\n")?
+            let bad: Vec<u8> = [99, 97, 102, 233, 10]
+            std.sys.Fs.write(std.path.join(vault, "bulk/bad.md"), bad)?
+            let found = call_text(mut server, "search_notes", r#"{"query":"pangolin","limit":200}"#)
+            assert found.contains("bulk/last.md")
+            assert !found.contains("bulk/N77.md")
+        }
+    }
+}
+
+priv fn write_bad(root: str, rel: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    // "café zebra" in Latin-1, which is not valid UTF-8.
+    let bytes: Vec<u8> = [99, 97, 102, 233, 32, 122, 101, 98, 114, 97, 10]
+    std.sys.Fs.write(std.path.join(root, rel), bytes)?
+}
+
+test "a server starts when one note is not utf-8 text" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-mcp-bad1")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("index.sqlite")?
+        seed(vault)?
+        write_bad(vault, "notes/Bad.md")?
+        provide { sql.sqlite.Open(cache.clone(), sql.sqlite.OpenOptions {}) } {
+            let idx = bloodglass.core.index_vault(vault, cache)?
+            let server = Server { idx: move idx, read_only: false }
+            assert call_text(mut server, "search_notes", r#"{"query":"Hello"}"#).contains("Alpha.md")
+            // The answer names the file and the reason, for a path and for a name.
+            let by_path = call_tool(mut server, "read_note", r#"{"path_or_title":"notes/Bad.md"}"#)
+            assert by_path.is_error()
+            assert result_text(by_path).contains("notes/Bad.md")
+            assert result_text(by_path).contains("UTF-8")
+            assert call_text(mut server, "list_backlinks", r#"{"path_or_title":"Bad"}"#).contains("UTF-8")
+            assert call_text(mut server, "read_note", r#"{"path_or_title":"Nope"}"#) == "note not found"
+            // Nothing is written to it.
+            let appended = call_tool(mut server, "append_note", r#"{"path_or_title":"Bad","content":"NEW\n"}"#)
+            assert appended.is_error()
+            assert result_text(appended).contains("UTF-8")
+            assert std.sys.Fs.read(std.path.join(vault, "notes/Bad.md"))?.len() == 11
+        }
+    }
+}
+
+test "a note that becomes unreadable is hidden until it is repaired" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-mcp-bad2")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("index.sqlite")?
+        seed(vault)?
+        write_note(vault, "Later.md", "giraffe #wild [[Alpha]]\n")?
+        provide { sql.sqlite.Open(cache.clone(), sql.sqlite.OpenOptions {}) } {
+            let idx = bloodglass.core.index_vault(vault, cache)?
+            let server = Server { idx: move idx, read_only: true }
+            assert call_text(mut server, "search_notes", r#"{"query":"giraffe"}"#).contains("Later.md")
+            write_bad(vault, "Later.md")?
+            for _i in 0..2 {
+                assert !call_text(mut server, "search_notes", r#"{"query":"giraffe"}"#).contains("Later.md")
+                assert !call_text(mut server, "list_backlinks", r#"{"path_or_title":"Alpha"}"#).contains("Later.md")
+                assert call_text(mut server, "read_note", r#"{"path_or_title":"Later"}"#).contains("UTF-8")
+            }
+            assert std.sys.Fs.read(std.path.join(vault, "Later.md"))?.len() == 11
+        }
+        // The same after a restart, where the cache still knew the old text.
+        provide { sql.sqlite.Open(cache.clone(), sql.sqlite.OpenOptions {}) } {
+            let idx = bloodglass.core.index_vault(vault, cache)?
+            let server = Server { idx: move idx, read_only: true }
+            assert !call_text(mut server, "search_notes", r#"{"query":"giraffe"}"#).contains("Later.md")
+            write_note(vault, "Later.md", "lion [[Alpha]]\n")?
+            assert call_text(mut server, "search_notes", r#"{"query":"lion"}"#).contains("Later.md")
+            assert call_text(mut server, "list_backlinks", r#"{"path_or_title":"Alpha"}"#).contains("Later.md")
+            // Its path does not fall back to a note with the same title.
+            write_note(vault, "Other.md", "---\ntitle: Later\n---\nother\n")?
+            write_bad(vault, "Later.md")?
+            assert call_text(mut server, "read_note", r#"{"path_or_title":"Later.md"}"#).contains("skipped Later.md")
+            remove_note(vault, "Other.md")?
+            // A bad file that is deleted is simply gone.
+            write_bad(vault, "Later.md")?
+            assert call_text(mut server, "read_note", r#"{"path_or_title":"Later"}"#).contains("UTF-8")
+            remove_note(vault, "Later.md")?
+            assert call_text(mut server, "read_note", r#"{"path_or_title":"Later"}"#) == "note not found"
+        }
+    }
+}
+
+test "append_note counts an unreadable note that shares the name" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-mcp-bad3")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("index.sqlite")?
+        std.sys.Fs.make_dir_all(std.path.join(vault, "work"))?
+        write_note(vault, "Projects.md", "Top\n")?
+        write_bad(vault, "work/Projects.md")?
+        provide { sql.sqlite.Open(cache.clone(), sql.sqlite.OpenOptions {}) } {
+            let idx = bloodglass.core.index_vault(vault, cache)?
+            let server = Server { idx: move idx, read_only: false }
+            let shared = call_tool(mut server, "append_note", r#"{"path_or_title":"Projects","content":"NEW\n"}"#)
+            assert shared.is_error()
+            assert result_text(shared).contains("work/Projects.md")
+            assert !std.sys.Fs.read_text(std.path.join(vault, "Projects.md"))?.contains("NEW")
+            // The path of the unreadable note never means the other one.
+            for tool in ["read_note", "list_backlinks", "graph_neighbors"] {
+                let other = call_tool(mut server, tool, r#"{"path_or_title":"work/Projects.md"}"#)
+                assert other.is_error()
+                assert result_text(other).contains("skipped work/Projects.md")
+            }
+            assert !call_tool(mut server, "append_note", r#"{"path_or_title":"Projects.md","content":"NEW\n"}"#).is_error()
+            assert std.sys.Fs.read_text(std.path.join(vault, "Projects.md"))?.contains("NEW")
+        }
+    }
+}
+
+test "many unreadable notes do not hide the good ones" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-mcp-bad4")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("index.sqlite")?
+        seed(vault)?
+        std.sys.Fs.make_dir_all(std.path.join(vault, "bulk"))?
+        provide { sql.sqlite.Open(cache.clone(), sql.sqlite.OpenOptions {}) } {
+            let idx = bloodglass.core.index_vault(vault, cache)?
+            let server = Server { idx: move idx, read_only: true }
+            for i in 0..80 { write_bad(vault, "bulk/B$i.md")? }
+            write_note(vault, "Good.md", "pangolin\n")?
+            assert call_text(mut server, "search_notes", r#"{"query":"pangolin"}"#).contains("Good.md")
+            assert server.idx.skipped.len() == 80
+            assert bloodglass.core.refresh_index(mut server.idx)? == 0
+            for i in 0..80 { write_note(vault, "bulk/B$i.md", "pangolin$i\n")? }
+            assert call_text(mut server, "search_notes", r#"{"query":"pangolin79"}"#).contains("bulk/B79.md")
+            assert server.idx.skipped.len() == 0
+        }
+    }
+}
+
+test "a name that fits two notes is not guessed, and frontmatter lists stay lists" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("bloodglass-mcp-names")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vault = tmp.join("vault")?
+        let cache = tmp.join("index.sqlite")?
+        seed(vault)?
+        write_note(vault, "a/Todo.md", "A\n")?
+        write_note(vault, "b/Todo.md", "B\n")?
+        provide { sql.sqlite.Open(cache.clone(), sql.sqlite.OpenOptions {}) } {
+            let server = Server { idx: bloodglass.core.index_vault(vault, cache)?, read_only: false }
+            for tool in ["read_note", "list_backlinks", "graph_neighbors"] {
+                let r = call_tool(mut server, tool, r#"{"path_or_title":"Todo"}"#)
+                assert r.is_error()
+                assert result_text(r).contains("a/Todo.md, b/Todo.md")
+            }
+            assert !call_tool(mut server, "read_note", r#"{"path_or_title":"b/Todo"}"#).is_error()
+            assert result_text(call_tool(mut server, "read_note", r#"{"path_or_title":"Alpha"}"#)).contains(r#""tags":["core"]"#)
+            let missing = call_tool(mut server, "append_note", r#"{"path_or_title":"Alpha","section":"Nope","content":"x"}"#)
+            assert missing.is_error()
+            assert result_text(missing).contains("no such heading")
+        }
+    }
+}
