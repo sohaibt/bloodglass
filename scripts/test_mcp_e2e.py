@@ -197,6 +197,27 @@ def run_ro(binary: str, vault: Path, cache: Path) -> None:
         proc.wait(timeout=5)
 
 
+def run_bad_args(binary: str, vault: Path, cache: Path) -> None:
+    v, c = str(vault), ["--cache", str(cache)]
+    cases = [([v, *c, flag], f"unknown option {flag}") for flag in ("--readonly", "--read_only", "-read-only", "--read-only=true")]
+    cases += [
+        (["--readonly", v, *c], "unknown option --readonly"),
+        ([v, *c, "read-only"], "unexpected argument read-only"),
+        ([v, "--cache"], "--cache needs a path"),
+        (c, "missing vault path"),
+    ]
+    for args, want in cases:
+        done = subprocess.run([binary, "mcp", *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+        if done.returncode != 1 or want not in done.stderr:
+            fail(f"mcp {args} must refuse to start: exit {done.returncode}, stderr {done.stderr!r}")
+    good = subprocess.run(
+        [binary, "mcp", "--read-only", f"--cache={cache}", v], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10
+    )
+    if good.returncode != 0:
+        fail(f"valid mcp options were refused: {good.stderr!r}")
+    print("bad arguments: ok")
+
+
 def main() -> None:
     binary = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("BLOODGLASS_BIN", "")
     if not binary:
@@ -210,6 +231,7 @@ def main() -> None:
         write_vault(vault)
         run_rw(binary, vault, cache)
         run_ro(binary, vault, Path(tmp) / "index-ro.sqlite")
+        run_bad_args(binary, vault, Path(tmp) / "index-args.sqlite")
     print("MCP E2E passed")
 
 

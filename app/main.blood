@@ -167,12 +167,36 @@ priv fn cmd_search(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
     }
 }
 
+/// Why `bloodglass mcp` must not start, if anything. An ignored typo of --read-only would leave the vault writable.
+priv fn mcp_args_error(args: Vec<str>) -> Option<str> {
+    let vaults: u64 = 0
+    let skip_next = false
+    for i in 1..args.len() {
+        if skip_next {
+            skip_next = false
+            continue
+        }
+        let a = args[i].clone()
+        if a == "--read-only" || a.starts_with("--cache=") { continue }
+        if a == "--cache" {
+            if i + 1 >= args.len() { return .Some("--cache needs a path") }
+            skip_next = true
+            continue
+        }
+        if a.starts_with("-") { return .Some("unknown option $a (options: --read-only, --cache <path>)") }
+        vaults += 1
+        if vaults > 1 { return .Some("unexpected argument $a") }
+    }
+    if vaults == 0 { return .Some("missing vault path") }
+    .None
+}
+
 priv fn cmd_mcp(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc } {
-    let pos = positional_after(args, 1)
-    if pos.len() < 1 {
-        std.sys.Stdio.eprintln("bloodglass mcp: missing vault path")
+    if mcp_args_error(args) is .Some(msg) {
+        std.sys.Stdio.eprintln("bloodglass mcp: $msg")
         return 1
     }
+    let pos = positional_after(args, 1)
     bloodglass.mcp.serve_vault(pos[0], flag_value(args, "--cache"), has_flag(args, "--read-only"))
 }
 
