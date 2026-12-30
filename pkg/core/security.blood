@@ -202,14 +202,25 @@ priv fn append_to_end(src: str, extra: str) -> str {
 }
 
 priv fn append_at_path(path: str, section: Option<str>, content: str) -> str needs { std.sys.Fs } fails { VaultError, std.sys.IoError, std.Malformed } {
+    let before = std.sys.Fs.stat(path)?
     let src = std.sys.Fs.read_text(path)?
     let next = if section is .Some(name) { append_under_section(src, name, content)? } else { append_to_end(src, content) }
-    atomic_write_text(path, next)?
+    write_if_unchanged(path, before, next)?
     path.clone()
 }
 
+/// Replace a note unless its time or size differs from `before`, so a save made since is not lost.
+priv fn write_if_unchanged(path: str, before: std.sys.Stat, content: str) -> () needs { std.sys.Fs } fails { VaultError, std.sys.IoError } {
+    // shortcut: a save between this check and the rename is still lost, use a file lock if editors ever honor one
+    let now = std.sys.Fs.stat(path)?
+    if now.modified.ns != before.modified.ns || now.len != before.len {
+        fail VaultError.Io { msg: "nothing was written: the note changed on disk, try again" }
+    }
+    atomic_write_text(path, content)?
+}
+
 /// Append content to a note, optionally under a heading. Fails `NoSection` and writes nothing when
-/// the note has no such heading.
+/// the note has no such heading, and `Io` when the note changes on disk during the call.
 pub fn append_note(vault_root: str, path_or_title: str, section: Option<str>, content: str) -> str needs { std.sys.Fs } fails { VaultError, std.sys.IoError, std.Malformed } {
     let path = find_note_path(vault_root, path_or_title)?
     append_at_path(path, section, content)?
