@@ -145,7 +145,7 @@ Read-only:
 
 `--read-only` blocks `create_note` and `append_note`.
 
-When a name fits more than one note, the tools list the matching paths and do not pick one. `append_note` with a `section` that is not in the note writes nothing and says so.
+When a name fits more than one note, the tools list the matching paths and do not pick one. `append_note` with a `section` that is not in the note writes nothing and says so. It also writes nothing if the note changes on disk between the read and the write. Edits that Obsidian has not saved yet are not visible to it.
 
 ## License
 

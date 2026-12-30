@@ -205,3 +205,22 @@ test "append_note writes nothing when the section is missing" {
         assert std.sys.Fs.read_text("/vault/notes/S.md")? == "## Log\n"
     }
 }
+
+test "an append does not replace a save made after the note was read" {
+    provide { std.sys.MemFs } {
+        seed_vault()?
+        let path = "/vault/notes/S.md"
+        std.sys.write_text(path, "old\n")?
+        let before = std.sys.Fs.stat(path)?
+        std.sys.write_text(path, "old\nedited in Obsidian\n")?
+        let refused = try { write_if_unchanged(path, before, "old\nnew\n")?; false } catch {
+            VaultError.Io { .. } => true
+            VaultError.Escape | VaultError.Forbidden | VaultError.Missing | VaultError.Exists | VaultError.BadInput | VaultError.NoSection => false
+            std.sys.IoError { .. } => false
+        }
+        assert refused
+        assert std.sys.Fs.read_text(path)? == "old\nedited in Obsidian\n"
+        write_if_unchanged(path, std.sys.Fs.stat(path)?, "new\n")?
+        assert std.sys.Fs.read_text(path)? == "new\n"
+    }
+}
